@@ -6264,8 +6264,21 @@ static int RunStabilityTest(void)
     TestHotkey();
     TestHotkeyStartupFallback();
     TestHotkeyAllOccupied();
+
+    /* 本轮新增的正常路径用例（必须在首个故障注入用例之前） */
+    TestTextEditStaleCommit(overlay);
+    TestTextEditReselectLoop(overlay);
+    TestTextEditEscEnter(overlay);
+    TestTextPrefixMeasure();
+    TestUndoDuringDraw();
+    TestUndoAfterCommit();
+    TestPathJoinBounds();
+    TestGdiCapacityArrayBounds();
+    TestAnnotationLoop1000();
+
     TestGdiLifecycle();
     TestTextAnnotSelectFailure();
+    TestBitmapDeleteFailure();
     TestGdiDeferredRelease();
     TestGdiDeferredBulk();
     TestGdiDeferredDuplicate();
