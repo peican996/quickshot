@@ -5597,6 +5597,103 @@ static void FreeGlobalFonts(void)
     g_fontLabel = g_fontToast = g_fontText = g_fontIcon = NULL;
 }
 
+/* 正常压力测试的资源基线快照。只覆盖失败计数与托管节点，
+ * 用来把“循环里的失败只打印”改成“前后对比必须为 0”，故障注入测试不参与。 */
+typedef struct {
+    int   sel;      /* g_gdiSelectFailures */
+    int   rest;     /* g_gdiRestoreFailures */
+    int   rel;      /* g_gdiReleaseFailures */
+    int   held;     /* g_gdiHeldCount：等待释放的对象数 */
+    int   tracked;  /* g_gdiHeldTracked：在册节点总数（含 held） */
+    DWORD gdi;      /* GdiCount 快照，仅记录不判定 */
+} GdiCounterSnap;
+
+static GdiCounterSnap GdiSnapNow(void)
+{
+    GdiCounterSnap s;
+    s.sel     = g_gdiSelectFailures;
+    s.rest    = g_gdiRestoreFailures;
+    s.rel     = g_gdiReleaseFailures;
+    s.held    = g_gdiHeldCount;
+    s.tracked = g_gdiHeldTracked;
+    s.gdi     = GdiCount();
+    return s;
+}
+
+/* 精确断言：三个失败计数增量为 0，且托管节点数回到入块值。
+ * GDI 总数只打印：子系统的进程级一次性缓存会让它在低配环境抖动。 */
+static void GdiSnapAssertNoDelta(const char *what, GdiCounterSnap before)
+{
+    GdiCounterSnap now = GdiSnapNow();
+    char label[160];
+    BOOL ok = now.sel == before.sel && now.rest == before.rest &&
+              now.rel == before.rel && now.held == before.held;
+
+    printf("  gdi snap [%s]: fail +%d/+%d/+%d, held %d -> %d, tracked %d -> %d, gdi %lu -> %lu\n",
+           what, now.sel - before.sel, now.rest - before.rest, now.rel - before.rel,
+           before.held, now.held, before.tracked, now.tracked,
+           (unsigned long)before.gdi, (unsigned long)now.gdi);
+    wsprintfA(label, "gdi snap [%s]: no new failures, custody back to baseline", what);
+    TestCheck(ok, label);
+}
+
+/* 正常路径的画笔/字体循环：连续 1000 次矩形 + 文字标注绘制。
+ * 与 TestGdiLifecycle 的故障注入无关，只验证正常绘制不新增失败、不留句柄。
+ * 暂未注册到 RunStabilityTest，用 unused 属性避免 gcc 的“定义未使用”告警。 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void TestAnnotationLoop1000(void)
+{
+    TestSurface s;
+    if (!TestSurfaceCreate(&s, 64, 64)) { TestCheck(FALSE, "annot loop: surface"); return; }
+
+    Annot rect, text;
+    ZeroMemory(&rect, sizeof(rect));
+    rect.kind  = AN_RECT;
+    rect.color = RGB(200, 40, 40);
+    rect.width = 2;
+    rect.rc.left = 4;   rect.rc.top = 4;
+    rect.rc.right = 40; rect.rc.bottom = 30;
+
+    ZeroMemory(&text, sizeof(text));
+    text.kind  = AN_TEXT;
+    text.color = RGB(250, 250, 250);
+    text.x     = 4;
+    text.y     = 36;
+    text.fontH = 14;
+    lstrcpynW(text.text, L"loop", 256);
+
+    /* 预热：字体子系统首次使用会建进程级缓存，先跑几轮再取基线 */
+    for (int i = 0; i < 8; i++) {
+        GdiPaintBatch wb;
+        GdiBatchInit(&wb);
+        DrawRectAnnot(s.dc, &rect, &wb);
+        DrawTextAnnot(s.dc, &text, &wb);
+        GdiBatchDrain(&wb);
+    }
+
+    GdiCounterSnap before = GdiSnapNow();
+    int loopFail = 0;
+    for (int i = 0; i < 1000; i++) {
+        GdiPaintBatch rb, tb;
+        GdiBatchInit(&rb);
+        GdiBatchInit(&tb);
+        if (DrawRectAnnot(s.dc, &rect, &rb)   == GdiRelUnreleased) loopFail++;
+        if (DrawTextAnnot(s.dc, &text, &tb)   == GdiRelUnreleased) loopFail++;
+        if (GdiBatchDrain(&rb) != 0) loopFail++;
+        if (GdiBatchDrain(&tb) != 0) loopFail++;
+    }
+    GdiCounterSnap after = GdiSnapNow();
+    printf("annot loop: 1000x rect+text, fails=%d, gdi %lu -> %lu\n",
+           loopFail, (unsigned long)before.gdi, (unsigned long)after.gdi);
+    TestCheck(loopFail == 0, "annot loop: 1000x rect+text released every object");
+    TestCheck(after.gdi <= before.gdi, "annot loop: gdi count back to baseline");
+    GdiSnapAssertNoDelta("annot loop", before);
+
+    TestSurfaceDestroy(&s);
+}
+
 static int RunStabilityTest(void)
 {
     printf("=== QuickShot stability self-test ===\n");
@@ -5619,19 +5716,32 @@ static int RunStabilityTest(void)
     TestOverlayEnsureGdi();                /* 正式测试前重建全局对象 */
     DWORD g0 = GdiCount();
     printf("  gdi baseline: %lu, after warmup: %lu\n", gBase, g0);
-    /* 正常渲染路径不允许出现任何 GDI 失败（注入测试在更后面才执行） */
-    TestCheck(g_gdiSelectFailures == 0 && g_gdiRestoreFailures == 0 &&
-              g_gdiReleaseFailures == 0,
+    /* 正常渲染路径不允许出现任何 GDI 失败（注入测试在更后面才执行）。
+     * 每个正常压力块前后都取快照：失败增量必须为 0，托管节点数回落到入块值；
+     * GDI 总数只记录，不作为判定依据（一次性缓存会让它在不同环境里抖动）。 */
+    GdiCounterSnap warmSnap = GdiSnapNow();
+    TestCheck(warmSnap.sel == 0 && warmSnap.rest == 0 && warmSnap.rel == 0,
               "no gdi failures during warmup rendering");
 
+    GdiCounterSnap capSnap = GdiSnapNow();
     TestCaptureLoop();
+    GdiSnapAssertNoDelta("capture 1000x", capSnap);
     printf("  gdi after capture: %lu\n", GdiCount());
+
+    GdiCounterSnap textSnap = GdiSnapNow();
     TestTextLifecycle(overlay);
     TestOverlayEnsureGdi();                /* 上一步收尾时释放过全局对象 */
+    GdiSnapAssertNoDelta("text 1000x", textSnap);
     printf("  gdi after text: %lu\n", GdiCount());
+
+    GdiCounterSnap mosaicSnap = GdiSnapNow();
     TestMosaic(overlay);
+    GdiSnapAssertNoDelta("mosaic", mosaicSnap);
     printf("  gdi after mosaic: %lu\n", GdiCount());
+
+    GdiCounterSnap discardSnap = GdiSnapNow();
     TestMosaicDiscard(overlay);
+    GdiSnapAssertNoDelta("mosaic discard", discardSnap);
     TestMosaicBudget();
     TestClipboard();
     TestClipboardBusy();
