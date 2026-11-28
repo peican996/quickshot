@@ -227,15 +227,36 @@ static void GetExePath(WCHAR *buf, DWORD n)
     GetModuleFileNameW(NULL, buf, n);
 }
 
-/* 把 "\a\b\c.exe" 换成 "\a\b\out.png" */
-static void MakeSiblingPath(const WCHAR *outName, WCHAR *out, DWORD n)
+/* 把 "\a\b\c.exe" 换成 "\a\b\out.png"。
+ * 返回值：FALSE 表示"目录 + 文件名 + 结尾 0"放不进 out（n 不够），
+ * 此时 out 一个字节都不写，调用方必须放弃该路径，
+ * 不能继续使用未初始化或只写了一部分的缓冲区。 */
+static BOOL MakeSiblingPath(const WCHAR *outName, WCHAR *out, DWORD n)
 {
+    if (!out || n == 0) return FALSE;
+
     WCHAR exe[MAX_PATH];
     GetExePath(exe, MAX_PATH);
+    exe[MAX_PATH - 1] = 0;                 /* GetModuleFileNameW 截断时保证有结尾 0 */
     WCHAR *slash = wcsrchr(exe, L'\\');
     if (slash) slash[1] = 0;
-    lstrcpynW(out, exe, n);
-    lstrcatW(out, outName);
+
+    int dirLen  = lstrlenW(exe);
+    int nameLen = outName ? lstrlenW(outName) : 0;
+    if (dirLen <= 0) return FALSE;
+
+    /* 先算总长度再写：长度超出就整体失败，绝不拼接出半截路径 */
+    if ((size_t)dirLen + (size_t)nameLen + 1 > (size_t)n) {
+        QSLog("MakeSiblingPath: 缓冲区不足 n=%lu need=%d name=%ls",
+              (unsigned long)n, dirLen + nameLen + 1, outName ? outName : L"");
+        return FALSE;
+    }
+
+    lstrcpynW(out, exe, (int)n);
+    if (lstrlenW(out) != dirLen) { out[0] = 0; return FALSE; }   /* 防御：截断即失败 */
+    lstrcpynW(out + dirLen, outName ? outName : L"", (int)(n - (DWORD)dirLen));
+    if (lstrlenW(out) != dirLen + nameLen) { out[0] = 0; return FALSE; }
+    return TRUE;
 }
 
 static void EnableDpiAwareness(void)
@@ -464,15 +485,17 @@ static BOOL GdiHeldTake(HGDIOBJ obj)
 }
 
 /* 位图类对象的统一丢弃：删除失败时同样交给托管链表，避免静默泄漏。
- * 调用前应确保位图已从 DC 选回（DC 已销毁或 GdiRestore 成功）。 */
-static void GdiDiscardBitmap(HBITMAP hbm)
+ * 调用前应确保位图已从 DC 选回（DC 已销毁或 GdiRestore 成功）。
+ * 返回 TRUE：对象已删除或已转交托管，调用方可以丢掉句柄；
+ * 返回 FALSE：删除与托管都失败，句柄仍归调用方，必须保留以便下次重试。 */
+static BOOL GdiDiscardBitmap(HBITMAP hbm)
 {
-    if (!hbm) return;
-    if (!DeleteObject(hbm)) {
-        QSLog("GdiDiscardBitmap: DeleteObject 失败 hbm=%p，转交托管", (void *)hbm);
-        if (!GdiHeldTake((HGDIOBJ)hbm))
-            QSLog("GdiDiscardBitmap: ERROR hbm=%p 托管失败", (void *)hbm);
-    }
+    if (!hbm) return TRUE;
+    if (GdiTryDelete((HGDIOBJ)hbm)) return TRUE;
+    QSLog("GdiDiscardBitmap: DeleteObject 失败 hbm=%p，转交托管", (void *)hbm);
+    if (GdiHeldTake((HGDIOBJ)hbm)) return TRUE;
+    QSLog("GdiDiscardBitmap: ERROR hbm=%p 托管失败，句柄仍归调用方", (void *)hbm);
+    return FALSE;
 }
 
 static void GdiBatchInit(GdiPaintBatch *b)
@@ -962,6 +985,12 @@ static BOOL OvDimBuffers(void)
 static BOOL CaptureVirtualScreen(void)
 {
     FreeCapture();                     /* 上一次的残留先收干净，避免重复调用时泄漏 */
+    /* 上一轮的 DC/位图没删掉时句柄还留在 g_ov 里，这里绝不能 ZeroMemory 覆盖掉它 */
+    if (g_ov.hdcCap || g_ov.hdcDim || g_ov.hdcBack ||
+        g_ov.hbmCap || g_ov.hbmDim || g_ov.hbmBack) {
+        QSLog("CaptureVirtualScreen: 旧截屏资源未能释放，拒绝覆盖句柄");
+        return FALSE;
+    }
     ZeroMemory(&g_ov, sizeof(g_ov));
 
     g_ov.vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -1004,12 +1033,25 @@ static void FreeCapture(void)
     RestoreOldBmp(g_ov.hdcDim,  &g_ov.oldBmpDim);
     RestoreOldBmp(g_ov.hdcBack, &g_ov.oldBmpBack);
 
-    if (g_ov.hdcCap)  { DeleteDC(g_ov.hdcCap);  g_ov.hdcCap = NULL; }
-    if (g_ov.hdcDim)  { DeleteDC(g_ov.hdcDim);  g_ov.hdcDim = NULL; }
-    if (g_ov.hdcBack) { DeleteDC(g_ov.hdcBack); g_ov.hdcBack = NULL; }
-    if (g_ov.hbmCap)  { DeleteObject(g_ov.hbmCap);  g_ov.hbmCap = NULL; }
-    if (g_ov.hbmDim)  { DeleteObject(g_ov.hbmDim);  g_ov.hbmDim = NULL; }
-    if (g_ov.hbmBack) { DeleteObject(g_ov.hbmBack); g_ov.hbmBack = NULL; }
+    /* DeleteDC 失败时保留句柄：位图还被它引用，硬置 NULL 只会在下一轮变成泄漏。
+     * 保留下来下次 FreeCapture 还会重试，函数因此是幂等的。 */
+    if (g_ov.hdcCap && !DeleteDC(g_ov.hdcCap))
+        QSLog("FreeCapture: DeleteDC(hdcCap) FAIL err=%lu，保留句柄重试", GetLastError());
+    else
+        g_ov.hdcCap = NULL;
+    if (g_ov.hdcDim && !DeleteDC(g_ov.hdcDim))
+        QSLog("FreeCapture: DeleteDC(hdcDim) FAIL err=%lu，保留句柄重试", GetLastError());
+    else
+        g_ov.hdcDim = NULL;
+    if (g_ov.hdcBack && !DeleteDC(g_ov.hdcBack))
+        QSLog("FreeCapture: DeleteDC(hdcBack) FAIL err=%lu，保留句柄重试", GetLastError());
+    else
+        g_ov.hdcBack = NULL;
+
+    /* 位图统一走 GdiDiscardBitmap：删除失败会转交托管，托管也失败才保留句柄 */
+    if (g_ov.hbmCap && GdiDiscardBitmap(g_ov.hbmCap))  g_ov.hbmCap = NULL;
+    if (g_ov.hbmDim && GdiDiscardBitmap(g_ov.hbmDim))  g_ov.hbmDim = NULL;
+    if (g_ov.hbmBack && GdiDiscardBitmap(g_ov.hbmBack)) g_ov.hbmBack = NULL;
     g_ov.pixCap = NULL;
 
     /* DC 已销毁，之前因恢复失败而挂起的临时对象现在可以真正释放 */
@@ -1158,12 +1200,18 @@ static void MosaicCacheFree(MosaicCache *c)
     }
     if (c->hdc) {
         if (c->oldBmp) GdiRestore(c->hdc, c->oldBmp, "mosaic cache bitmap");
-        DeleteDC(c->hdc);
-        c->hdc = NULL;
-        GdiFlushDeferred();                 /* 缓存的 DC 已销毁，挂起对象可释放 */
+        if (DeleteDC(c->hdc)) {
+            c->hdc    = NULL;
+            c->oldBmp = NULL;
+            GdiFlushDeferred();             /* 缓存的 DC 已销毁，挂起对象可释放 */
+        } else {
+            QSLog("MosaicCacheFree: DeleteDC FAIL err=%lu，保留句柄重试", GetLastError());
+        }
+    } else {
+        c->oldBmp = NULL;
     }
-    c->oldBmp = NULL;
-    if (c->hbm) { GdiDiscardBitmap(c->hbm); c->hbm = NULL; }
+    /* 位图删除失败时保留句柄，下次 FreeCapture/释放流程还能再试 */
+    if (c->hbm && GdiDiscardBitmap(c->hbm)) c->hbm = NULL;
     c->bits = NULL;
     c->capW = c->capH = 0;
     c->epoch = 0;
@@ -1191,6 +1239,11 @@ static BOOL MosaicEnsure(MosaicCache *c, int w, int h)
 {
     if (c->hbm && c->hdc && c->bits && c->capW >= w && c->capH >= h) return TRUE;
     MosaicCacheFree(c);
+    if (c->hbm || c->hdc) {                /* 上一块缓存没释放掉：不能覆盖句柄，否则真丢了 */
+        QSLog("MosaicEnsure: 缓存释放未完成 hbm=%p hdc=%p，放弃重建",
+              (void *)c->hbm, (void *)c->hdc);
+        return FALSE;
+    }
 
     BITMAPINFO bi;
     ZeroMemory(&bi, sizeof(bi));
@@ -1409,15 +1462,15 @@ static HBITMAP BuildFinalBitmap(int x, int y, int w, int h, void **ppBits)
     if (!hdcScreen) return NULL;
     HBITMAP hbm = CreateDIBSection(hdcScreen, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
     ReleaseDC(NULL, hdcScreen);
-    if (!hbm || !bits) { if (hbm) DeleteObject(hbm); return NULL; }
+    if (!hbm || !bits) { GdiDiscardBitmap(hbm); return NULL; }
 
     HDC dc = CreateCompatibleDC(NULL);
-    if (!dc) { DeleteObject(hbm); return NULL; }
+    if (!dc) { GdiDiscardBitmap(hbm); return NULL; }
 
     HGDIOBJ old = NULL;
     if (!GdiSelect(dc, hbm, &old)) {
         DeleteDC(dc);
-        DeleteObject(hbm);
+        GdiDiscardBitmap(hbm);
         return NULL;
     }
 
@@ -2705,7 +2758,7 @@ static LRESULT CALLBACK PinProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 DeleteDC(pd->hdc);
                 GdiFlushDeferred();        /* 钉图 DC 已销毁，挂起对象可释放 */
             }
-            if (pd->hbm) DeleteObject(pd->hbm);
+            if (pd->hbm) GdiDiscardBitmap(pd->hbm);
             free(pd);
             SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         }
@@ -2717,20 +2770,20 @@ static LRESULT CALLBACK PinProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 static void CreatePinWindow(HBITMAP hbm, void *bits, int w, int h, int x, int y)
 {
     PinData *pd = (PinData *)calloc(1, sizeof(PinData));
-    if (!pd) { DeleteObject(hbm); return; }
+    if (!pd) { GdiDiscardBitmap(hbm); return; }
 
     pd->hbm  = hbm;
     pd->bits = bits;
     pd->w    = w;
     pd->h    = h;
     pd->hdc = CreateCompatibleDC(NULL);
-    if (!pd->hdc) { DeleteObject(hbm); free(pd); return; }
+    if (!pd->hdc) { GdiDiscardBitmap(hbm); free(pd); return; }
 
     HGDIOBJ oldBmp = NULL;
     if (!GdiSelect(pd->hdc, hbm, &oldBmp)) {
         DeleteDC(pd->hdc);
         GdiFlushDeferred();
-        DeleteObject(hbm);
+        GdiDiscardBitmap(hbm);
         free(pd);
         return;
     }
@@ -2744,7 +2797,7 @@ static void CreatePinWindow(HBITMAP hbm, void *bits, int w, int h, int x, int y)
         GdiRestore(pd->hdc, pd->oldBmp, "pin create restore");
         DeleteDC(pd->hdc);
         GdiFlushDeferred();
-        DeleteObject(pd->hbm);
+        GdiDiscardBitmap(pd->hbm);
         free(pd);
         return;
     }
@@ -2821,7 +2874,7 @@ static void OverlayFinish(void)
     } else {
         QSLog("OverlayFinish: BuildFinalBitmap FAIL");
     }
-    if (hbm) DeleteObject(hbm);
+    if (hbm) GdiDiscardBitmap(hbm);
 
     if (!g_toast) {
         if (copied && saved)             lstrcpynW(msg, L"已复制  ·  已保存到 Screenshots", 512);
@@ -3645,7 +3698,10 @@ static int RunDemoShot(const WCHAR *bgPath, const WCHAR *outPath, BOOL showAll)
 static int RunCaptureTest(void)
 {
     WCHAR out[MAX_PATH];
-    MakeSiblingPath(L"selftest.png", out, MAX_PATH);
+    if (!MakeSiblingPath(L"selftest.png", out, MAX_PATH)) {
+        printf("FAIL: selftest path\n");
+        return 1;
+    }
 
     /* 造一个可验证的图案，避免在无桌面会话里全黑看不清 */
     if (!CaptureVirtualScreen()) {
@@ -3866,9 +3922,14 @@ static int RunToolbarTest(void)
     DeleteDC(dc);
 
     WCHAR out[MAX_PATH];
-    MakeSiblingPath(L"toolbar.png", out, MAX_PATH);
+    if (!MakeSiblingPath(L"toolbar.png", out, MAX_PATH)) {
+        GdiDiscardBitmap(hbm);
+        OverlayGdiFree();
+        printf("FAIL: toolbar path\n");
+        return 1;
+    }
     BOOL ok = SaveBitmapToPng(hbm, out);
-    DeleteObject(hbm);
+    GdiDiscardBitmap(hbm);
     OverlayGdiFree();
     printf("png: %s -> %ls\n", ok ? "ok" : "FAIL", out);
     return (ok && bad == 0 && curBad == 0) ? 0 : 1;
@@ -6037,6 +6098,117 @@ static void TestAnnotationLoop1000(void)
     TestSurfaceDestroy(&s);
 }
 
+/* 路径拼接边界：MakeSiblingPath 必须在写之前算清长度，
+ * 放不下就整体失败，绝不能写出截断路径或半截内容。 */
+void TestPathJoinBounds(void)
+{
+    WCHAR exe[MAX_PATH];
+    GetExePath(exe, MAX_PATH);
+    exe[MAX_PATH - 1] = 0;
+    WCHAR *slash = wcsrchr(exe, L'\\');
+    if (slash) slash[1] = 0;
+    int dirLen = lstrlenW(exe);
+
+    WCHAR name[64];
+    enum { NAME_LEN = 20 };
+    for (int i = 0; i < NAME_LEN; i++) name[i] = (WCHAR)L'a';
+    name[NAME_LEN] = 0;
+
+    const WCHAR sentinel = (WCHAR)0x7FFF;
+    WCHAR out[MAX_PATH];
+    for (int i = 0; i < MAX_PATH; i++) out[i] = sentinel;
+
+    /* 1) 刚好足够：目录 + 文件名 + 结尾 0 */
+    DWORD exact = (DWORD)(dirLen + NAME_LEN + 1);
+    BOOL ok = MakeSiblingPath(name, out, exact);
+    BOOL exactOk = ok && (int)wcslen(out) == dirLen + NAME_LEN &&
+                   out[dirLen + NAME_LEN] == 0 &&
+                   wcsncmp(out, exe, (size_t)dirLen) == 0 &&
+                   wcscmp(out + dirLen, name) == 0;
+    printf("path join: exact n=%lu dir=%d ok=%d\n", (unsigned long)exact, dirLen, ok);
+    TestCheck(exactOk, "path join: exact-size buffer succeeds");
+
+    /* 2) 少一个字符：必须失败，且一个字符都不写 */
+    for (int i = 0; i < MAX_PATH; i++) out[i] = sentinel;
+    BOOL shortOk = MakeSiblingPath(name, out, exact - 1);
+    BOOL untouched = TRUE;
+    for (DWORD i = 0; i < exact && i < (DWORD)MAX_PATH; i++)
+        if (out[i] != sentinel) untouched = FALSE;
+    printf("path join: n=%lu (one short) ok=%d untouched=%d\n",
+           (unsigned long)(exact - 1), shortOk, untouched);
+    TestCheck(!shortOk && untouched, "path join: one-char-short buffer fails without writing");
+
+    /* 3) 空 outName：结果恰好是 exe 所在目录（含结尾反斜杠） */
+    for (int i = 0; i < MAX_PATH; i++) out[i] = sentinel;
+    BOOL emptyOk = MakeSiblingPath(L"", out, (DWORD)(dirLen + 1));
+    BOOL emptySmall = MakeSiblingPath(L"", out, (DWORD)dirLen);   /* 连目录都放不下 */
+    int  emptyLen = emptyOk ? (int)wcslen(out) : -1;
+    printf("path join: empty name ok=%d len=%d small=%d\n", emptyOk, emptyLen, emptySmall);
+    TestCheck(emptyOk && emptyLen == dirLen && out[dirLen] == 0 &&
+              wcscmp(out, exe) == 0, "path join: empty name yields exe directory");
+    TestCheck(!emptySmall, "path join: buffer shorter than directory fails");
+
+    /* 4) 目录本身超长（缓冲区远小于目录长度）：失败且不写 */
+    for (int i = 0; i < MAX_PATH; i++) out[i] = sentinel;
+    BOOL longOk = MakeSiblingPath(L"x.png", out, 8);
+    BOOL longUntouched = TRUE;
+    for (int i = 0; i < 8; i++) if (out[i] != sentinel) longUntouched = FALSE;
+    printf("path join: dir=%d vs n=8 ok=%d untouched=%d\n", dirLen, longOk, longUntouched);
+    TestCheck(!longOk && longUntouched, "path join: too-small buffer rejects long directory");
+}
+
+/* 位图删除失败必须转交托管；DC 销毁后 flush 应真正释放，
+ * 而不是像旧实现那样删不掉就静默丢句柄。 */
+void TestBitmapDeleteFailure(void)
+{
+    DWORD g0 = GdiCount();
+    int heldBase = g_gdiHeldCount;
+    int done0    = g_gdiHeldDone;
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = 32;
+    bi.bmiHeader.biHeight      = -32;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP hbm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HDC dc = hbm ? CreateCompatibleDC(NULL) : NULL;
+    HGDIOBJ old = NULL;
+    BOOL selected = dc ? GdiSelect(dc, hbm, &old) : FALSE;
+    if (!hbm || !bits || !dc || !selected) {
+        if (dc) DeleteDC(dc);
+        if (hbm) DeleteObject(hbm);
+        TestCheck(FALSE, "bitmap delete: surface");
+        return;
+    }
+
+    /* DC 已销毁，位图不再被任何 DC 引用，但仍然让删除失败一次 */
+    DeleteDC(dc);
+    GdiFlushDeferred();
+
+    g_gdiDeleteFailInject = 1;
+    BOOL discarded = GdiDiscardBitmap(hbm);
+    g_gdiDeleteFailInject = 0;
+
+    printf("bitmap delete: discarded=%d held=%d (base %d) contains=%d\n",
+           discarded, g_gdiHeldCount, heldBase, GdiHeldContains((HGDIOBJ)hbm));
+    TestCheck(discarded, "bitmap delete: un-deletable bitmap is taken into custody");
+    TestCheck(g_gdiHeldCount == heldBase + 1, "bitmap delete: custody count grows by one");
+    TestCheck(GdiHeldContains((HGDIOBJ)hbm), "bitmap delete: exact handle reachable in custody list");
+
+    /* DC 早已销毁，flush 可以真正删除它 */
+    GdiFlushDeferred();
+    printf("bitmap delete: after flush held=%d freed=%d\n",
+           g_gdiHeldCount, g_gdiHeldDone - done0);
+    TestCheck(g_gdiHeldCount == heldBase, "bitmap delete: custody drained after flush");
+    TestCheck(g_gdiHeldDone == done0 + 1, "bitmap delete: held bitmap finally released");
+    TestCheck(GdiCount() <= g0, "bitmap delete: no gdi growth");
+}
+
 static int RunStabilityTest(void)
 {
     printf("=== QuickShot stability self-test ===\n");
@@ -6146,8 +6318,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show)
         WCHAR on[8] = {0};
         if (GetEnvironmentVariableW(L"QS_LOG", on, 8) > 0) {
             WCHAR lp[MAX_PATH];
-            MakeSiblingPath(L"quickshot.log", lp, MAX_PATH);
-            g_logf = _wfopen(lp, L"w");
+            if (MakeSiblingPath(L"quickshot.log", lp, MAX_PATH))
+                g_logf = _wfopen(lp, L"w");
             QSLog("=== QuickShot start, dpi aware ===");
         }
     }
