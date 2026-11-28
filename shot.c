@@ -4760,9 +4760,14 @@ static void TestGdiLifecycle(void)
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(255, 0, 0));
     if (pen) {
         HGDIOBJ op = NULL;
-        TestCheck(GdiSelect(s.dc, pen, &op), "gdi: select pen");
-        TestCheck(GdiRestore(s.dc, op, "pen restore"), "gdi: restore pen");
-        TestCheck(DeleteObject(pen) ? TRUE : FALSE, "gdi: delete after successful restore");
+        BOOL sel = GdiSelect(s.dc, pen, &op);
+        TestCheck(sel, "gdi: select pen");
+        /* 选入失败时 op 仍是 NULL，跳过恢复：否则会虚增 g_gdiRestoreFailures，
+         * 污染后续“零失败”快照 */
+        if (sel) TestCheck(GdiRestore(s.dc, op, "pen restore"), "gdi: restore pen");
+        BOOL freed = DeleteObject(pen) ? TRUE : FALSE;
+        TestCheck(freed, "gdi: delete after successful restore");
+        if (!freed) GdiHeldTake((HGDIOBJ)pen);      /* 删不掉也要交托管，不能丢句柄 */
     }
 
     /* --- 恢复失败识别：拿一个已删除对象的句柄当“原对象” --- */
@@ -4994,8 +4999,20 @@ static void TestGdiDeferredBulk(void)
     printf("defer bulk: made=%d held=%d (base %d)\n", made, g_gdiHeldCount, base);
     TestCheck(made == NBULK, "defer bulk: 80 objects accepted (no fixed cap)");
     TestCheck(g_gdiHeldCount == base + NBULK, "defer bulk: 80 entries in custody list");
-    TestCheck(GdiHeldContains((HGDIOBJ)pens[0]) && GdiHeldContains((HGDIOBJ)pens[NBULK - 1]),
-              "defer bulk: first and last handles are reachable");
+    /* 只有真的造满 80 个时才允许读 pens[NBULK-1]；
+     * 否则按实际条目数取首尾，绝读未初始化的槽位。 */
+    if (made == NBULK) {
+        TestCheck(GdiHeldContains((HGDIOBJ)pens[0]) &&
+                  GdiHeldContains((HGDIOBJ)pens[NBULK - 1]),
+                  "defer bulk: first and last handles are reachable");
+    } else if (made > 0) {
+        TestCheck(GdiHeldContains((HGDIOBJ)pens[0]) &&
+                  GdiHeldContains((HGDIOBJ)pens[made - 1]),
+                  "defer bulk: first and last accepted handles are reachable");
+        TestCheck(FALSE, "defer bulk: stopped before 80 objects");
+    } else {
+        TestCheck(FALSE, "defer bulk: no object could be created");
+    }
 
     GdiFlushDeferred();                     /* 都未被选入 DC，可直接删 */
     printf("defer bulk: after flush held=%d freed=%d\n",
@@ -5023,9 +5040,20 @@ static void TestGdiDeferredDuplicate(void)
     TestCheck(g_gdiHeldCount == base + 1, "defer dup: only one entry kept");
 
     GdiFlushDeferred();                     /* 未被选入，可以直接删 */
+    if (!b) DeleteObject(p);                /* 两次登记都失败：句柄仍归本函数 */
     TestCheck(g_gdiHeldCount == base, "defer dup: released exactly once");
     TestCheck(g_gdiHeldDone == done0 + 1, "defer dup: free counted once");
     TestCheck(GdiCount() <= g0, "defer dup: no gdi growth");
+}
+
+/* 容量测试专用兜底：数组写不下时销毁 DC，并让仍可达的句柄立刻回收，
+ * 保证失败分支不会把对象留在托管链表里污染后续用例。 */
+static void TestCapacityDrop(HDC dc, HPEN p)
+{
+    if (dc) DeleteDC(dc);                   /* 先解除 DC 引用，托管对象才可能真删 */
+    GdiFlushDeferred();
+    if (p && !GdiHeldContains((HGDIOBJ)p) && GetObjectType(p) != 0)
+        DeleteObject(p);                    /* 未登记成功也未托管的句柄仍归本函数 */
 }
 
 /* 容量耗尽（真实调用链）：
@@ -5035,7 +5063,9 @@ static void TestGdiDeferredDuplicate(void)
  *   最后销毁全部 DC，验证 partial 释放、重试失败、重复登记、批次兜底和最终清空。 */
 static void TestGdiDeferredCapacity(void)
 {
-    enum { NPRIOR = 76, NEXTRA = 8, NCAP = NPRIOR + 1 + NEXTRA + 2 };
+    /* 实际写入点数 = NPRIOR + 1（第 77 个）+ NEXTRA + 3（绘制批次 / 会话批次 /
+     * 在册对象）= 88；数组按 90 项声明，每个写入点前还有下标守卫，不允许越界。 */
+    enum { NPRIOR = 76, NEXTRA = 8, NCAP = NPRIOR + 1 + NEXTRA + 3 + 2 };
     static HDC  dcs[NCAP];
     static HPEN pens[NCAP];
     int ndc = 0;
@@ -5057,6 +5087,11 @@ static void TestGdiDeferredCapacity(void)
             break;
         }
         if (!GdiHeldTake(p)) { DeleteObject(p); DeleteDC(dc); break; }
+        if (ndc >= NCAP) {                 /* 守卫：绝不越界写 */
+            TestCheck(FALSE, "custody cap: array slot exhausted");
+            TestCapacityDrop(dc, p);
+            break;
+        }
         dcs[ndc] = dc; pens[ndc] = p; ndc++;
     }
     printf("custody cap: filled=%d/%d held=%d\n", ndc, NPRIOR, g_gdiHeldCount);
@@ -5089,7 +5124,12 @@ static void TestGdiDeferredCapacity(void)
         TestCheck(st2 == GdiRelHeld && g_gdiHeldCount == base + NPRIOR + 1,
                   "custody cap: duplicate release keeps exactly one entry");
 
-        dcs[ndc] = extraDc; pens[ndc] = extra; ndc++; capMade++;
+        if (ndc >= NCAP) {                 /* 守卫：绝不越界写 */
+            TestCheck(FALSE, "custody cap: array slot exhausted");
+            TestCapacityDrop(extraDc, extra);
+        } else {
+            dcs[ndc] = extraDc; pens[ndc] = extra; ndc++; capMade++;
+        }
     } else {
         if (extra) DeleteObject(extra);
         if (extraDc) DeleteDC(extraDc);
@@ -5112,8 +5152,14 @@ static void TestGdiDeferredCapacity(void)
         GdiReleaseStatus st = GdiRelease(dc, p, old, NULL_PEN, "cap extra");
         g_gdiDeleteFailInject = 0;
         if (st != GdiRelHeld || !GdiHeldContains((HGDIOBJ)p) || g_gdiHeldCount != h0 + 1) {
-            dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++;
+            if (ndc < NCAP) { dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++; }
+            else            { TestCapacityDrop(dc, p); }
             TestCheck(FALSE, "custody cap: consecutive object keeps custody");
+            break;
+        }
+        if (ndc >= NCAP) {                 /* 守卫：绝不越界写 */
+            TestCheck(FALSE, "custody cap: array slot exhausted");
+            TestCapacityDrop(dc, p);
             break;
         }
         dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++; extraMade++;
@@ -5145,7 +5191,12 @@ static void TestGdiDeferredCapacity(void)
             TestCheck(left == 0 && b.count == 0 && GdiHeldContains((HGDIOBJ)p),
                       "custody cap: batch drain hands handle to custody list");
 
-            dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++;
+            if (ndc >= NCAP) {             /* 守卫：绝不越界写 */
+                TestCheck(FALSE, "custody cap: array slot exhausted");
+                TestCapacityDrop(dc, p);
+            } else {
+                dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++;
+            }
         } else {
             if (p) DeleteObject(p);
             if (dc) DeleteDC(dc);
@@ -5176,7 +5227,12 @@ static void TestGdiDeferredCapacity(void)
             TestCheck(g_gdiSessionBatch.count == 0 && GdiHeldContains((HGDIOBJ)p),
                       "custody cap: session batch hands handle to custody list");
 
-            dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++;
+            if (ndc >= NCAP) {             /* 守卫：绝不越界写 */
+                TestCheck(FALSE, "custody cap: array slot exhausted");
+                TestCapacityDrop(dc, p);
+            } else {
+                dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++;
+            }
         } else {
             if (p) DeleteObject(p);
             if (dc) DeleteDC(dc);
@@ -5203,7 +5259,12 @@ static void TestGdiDeferredCapacity(void)
                    (int)st, b.count, g_gdiHeldCount);
             TestCheck(st == GdiRelHeld && b.count == 0 && GdiHeldContains((HGDIOBJ)p),
                       "custody cap: preallocated tracked handle ignores oom");
-            dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++;
+            if (ndc >= NCAP) {             /* 守卫：绝不越界写 */
+                TestCheck(FALSE, "custody cap: array slot exhausted");
+                TestCapacityDrop(dc, p);
+            } else {
+                dcs[ndc] = dc; pens[ndc] = p; ndc++; capMade++;
+            }
         } else {
             if (p) { DeleteObject(p); GdiTrackForget(p); }
             if (dc) DeleteDC(dc);
@@ -5264,10 +5325,74 @@ static void TestGdiDeferredCapacity(void)
     /* 9) 恢复后仍能正常登记与释放 */
     HPEN again = CreatePen(PS_SOLID, 1, RGB(7, 7, 7));
     if (again) {
-        TestCheck(GdiHeldTake(again), "custody cap: registration works again after drain");
+        BOOL reg = GdiHeldTake(again);
+        TestCheck(reg, "custody cap: registration works again after drain");
+        if (!reg) DeleteObject(again);      /* 登记失败：句柄仍归本函数 */
         GdiFlushDeferred();
         TestCheck(g_gdiHeldCount == base, "custody cap: recovered entry released");
     }
+}
+
+/* 数组边界回归：按与容量测试相同的规模走一遍登记/清理，断言写入下标
+ * 始终小于数组长度，且结束后托管链表与在册节点都回到入测状态。
+ * 暂不在 RunStabilityTest 注册，保留给容量相关改动做快速回归。
+ * （非 static：未注册也必须有引用，避免 -Wunused-function） */
+void TestGdiCapacityArrayBounds(void)
+{
+    enum { NCAPB = 90 };                    /* 与容量测试的 NCAP 同量级 */
+    static HDC  dcs[NCAPB];
+    static HPEN pens[NCAPB];
+    int ndc = 0;
+    int overflow = 0;
+
+    DWORD g0 = GdiCount();
+    int base     = g_gdiHeldCount;
+    int tracked0 = g_gdiHeldTracked;
+
+    for (int i = 0; i < NCAPB; i++) {
+        HDC dc = CreateCompatibleDC(NULL);
+        HPEN p = CreatePen(PS_SOLID, 1, RGB(i & 0xFF, (i * 3) & 0xFF, 0x40));
+        HGDIOBJ old = NULL;
+        if (!dc || !p || !GdiSelect(dc, p, &old) || !GdiHeldTake(p)) {
+            if (p) DeleteObject(p);
+            if (dc) DeleteDC(dc);
+            break;
+        }
+        if (ndc >= NCAPB) {                 /* 守卫：写满即停，绝不越界写 */
+            overflow++;
+            TestCapacityDrop(dc, p);
+            break;
+        }
+        dcs[ndc] = dc;
+        pens[ndc] = p;
+        ndc++;
+    }
+
+    printf("capacity bounds: made=%d/%d held=%d (base %d)\n",
+           ndc, NCAPB, g_gdiHeldCount, base);
+    TestCheck(ndc == NCAPB, "capacity bounds: every array slot used once");
+    TestCheck(overflow == 0 && ndc <= NCAPB,
+              "capacity bounds: write index never reaches array size");
+    TestCheck(g_gdiHeldCount == base + ndc,
+              "capacity bounds: each object has exactly one custody entry");
+    if (ndc > 0) {
+        TestCheck(GdiHeldContains((HGDIOBJ)pens[0]) &&
+                  GdiHeldContains((HGDIOBJ)pens[ndc - 1]),
+                  "capacity bounds: first and last handles reachable");
+    } else {
+        TestCheck(FALSE, "capacity bounds: no object registered");
+    }
+
+    for (int i = 0; i < ndc; i++) {
+        if (dcs[i]) { DeleteDC(dcs[i]); dcs[i] = NULL; }
+    }
+    GdiFlushDeferred();
+    GdiFlushDeferred();                     /* 重复清理必须幂等 */
+    printf("capacity bounds: after dc destroy held=%d tracked=%d\n",
+           g_gdiHeldCount, g_gdiHeldTracked);
+    TestCheck(g_gdiHeldCount == base, "capacity bounds: custody list back to baseline");
+    TestCheck(g_gdiHeldTracked == tracked0, "capacity bounds: tracked nodes back to baseline");
+    TestCheck(GdiCount() <= g0, "capacity bounds: no gdi growth");
 }
 
 /* 托管链表清理不能释放仍被 DC 引用、且这次删除失败的对象 */
@@ -5298,6 +5423,14 @@ static void TestGdiDeferredOwnership(void)
     TestCheck(g_gdiHeldCount == base + 1, "defer own: still held while dc alive");
     TestCheck(GdiHeldContains((HGDIOBJ)p), "defer own: exact handle still reachable");
     TestCheck(GetObjectType(p) != 0, "defer own: flush does not force-delete referenced object");
+
+    if (!retained) {
+        /* 未登记成功：句柄仍归本函数；注入若没被消费也必须清掉，
+         * 否则会污染后续用例的删除行为 */
+        g_gdiDeleteFailInject = 0;
+        if (selected) GdiRestore(s.dc, old, "defer own fallback");
+        DeleteObject(p);
+    }
 
     TestSurfaceDestroy(&s);                 /* DC 销毁后再清一次 */
     TestCheck(g_gdiHeldCount == base, "defer own: released after dc destroyed");
