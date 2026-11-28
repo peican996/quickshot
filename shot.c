@@ -1320,7 +1320,8 @@ static GdiReleaseStatus DrawNumberAnnot(HDC hdc, const Annot *a, GdiPaintBatch *
     if (GdiSelect(hdc, f, &oldF)) {
         int oldBk = SetBkMode(hdc, TRANSPARENT);
         COLORREF oldTc = SetTextColor(hdc, RGB(255, 255, 255));
-        DrawTextW(hdc, a->text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, a->text, -1, &r,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SetTextColor(hdc, oldTc);
         SetBkMode(hdc, oldBk);
         stF = GdiPaintRelease(hdc, f, oldF, DEFAULT_GUI_FONT, "number font", batch);
@@ -1346,7 +1347,8 @@ static GdiReleaseStatus DrawTextAnnot(HDC hdc, const Annot *a, GdiPaintBatch *ba
         int oldBk = SetBkMode(hdc, TRANSPARENT);
         COLORREF oldTc = SetTextColor(hdc, a->color);
         RECT r = { a->x, a->y, a->x + 4000, a->y + a->fontH * 3 };
-        DrawTextW(hdc, a->text, -1, &r, DT_LEFT | DT_TOP | DT_NOCLIP | DT_SINGLELINE);
+        DrawTextW(hdc, a->text, -1, &r,
+                  DT_LEFT | DT_TOP | DT_NOCLIP | DT_SINGLELINE | DT_NOPREFIX);
         SetTextColor(hdc, oldTc);
         SetBkMode(hdc, oldBk);
         return GdiPaintRelease(hdc, f, oldF, DEFAULT_GUI_FONT, "text font", batch);
@@ -2434,6 +2436,8 @@ static GdiReleaseStatus TextAnnotRect(const Annot *a, RECT *out, GdiPaintBatch *
         if (f) {
             HGDIOBJ of = NULL;
             if (GdiSelect(dc, f, &of)) {
+                /* 按字面串测量：与 DrawTextAnnot 的 DT_NOPREFIX 绘制规则一致，
+                 * 不能用 DrawText/DT_CALCRECT（它会把 & 当助记符前缀吞掉） */
                 GetTextExtentPoint32W(dc, a->text, lstrlenW(a->text), &s);
                 st = GdiPaintRelease(dc, f, of, DEFAULT_GUI_FONT, "measure font", batch);
             } else {
@@ -2833,9 +2837,16 @@ static void OverlayFinish(void)
     OverlayClose();
 }
 
-/* 撤销一条；如果撤掉的是序号，编号也要退回去 */
+/* 撤销一条；如果撤掉的是序号，编号也要退回去。
+ * 只在选区稳定、没有拖拽时允许：ST_DRAW（含 ST_NEW/ST_MOVE/ST_RESIZE）下
+ * 最后一条就是“正在画的那条”，撤掉它之后 WM_MOUSEMOVE / WM_LBUTTONUP
+ * 会顺着减小后的 g_annCount 改写上一条已完成标注。这里统一拦截。 */
 static void UndoOne(void)
 {
+    if (g_ov.state != ST_SELECTED) {
+        QSLog("overlay: undo ignored, state=%d count=%d", g_ov.state, g_annCount);
+        return;
+    }
     if (g_annCount <= 0) return;
     if (g_ann[g_annCount - 1].kind == AN_NUMBER && g_numberNext > 1)
         g_numberNext--;
@@ -5735,6 +5746,143 @@ static void TestRestoreOldBmp(void)
     DeleteDC(dc);
     TestCheck(DeleteObject(bmp) ? TRUE : FALSE,
               "restore: bitmap deletable after forced restore failure");
+}
+
+/* 拖动绘制中不得撤销：正在画的那条就是 g_ann[g_annCount-1]，
+ * 撤掉它会让随后的 WM_MOUSEMOVE / WM_LBUTTONUP 改写上一条已完成标注。 */
+void TestUndoDuringDraw(void)
+{
+    int  saveCount  = g_annCount;
+    int  saveNext   = g_numberNext;
+    int  saveState  = g_ov.state;
+    RECT saveSel    = g_ov.sel;
+    BOOL saveHasSel = g_ov.hasSel;
+    HWND saveHwnd   = g_ov.hwnd;
+
+    g_ov.hwnd   = NULL;                    /* 撤销里的重绘不碰窗口 */
+    g_ov.hasSel = TRUE;
+    g_ov.sel    = RectNorm(10, 10, 200, 200);
+    g_numberNext = 3;
+    g_annCount = 0;
+
+    Annot *done = &g_ann[g_annCount++];    /* 已完成的一条 */
+    ZeroMemory(done, sizeof(*done));
+    done->kind  = AN_RECT;
+    done->color = ANN_COLOR;
+    done->rc    = RectNorm(20, 20, 120, 120);
+
+    Annot *live = &g_ann[g_annCount++];    /* 正在拖的那条 */
+    ZeroMemory(live, sizeof(*live));
+    live->kind  = AN_RECT;
+    live->color = ANN_COLOR;
+    live->rc    = RectNorm(30, 30, 40, 40);
+
+    g_ov.state = ST_DRAW;
+    RECT doneRc = done->rc;                /* 撤销后会被误改的就是这一条 */
+    int before = g_annCount;
+    UndoOne();
+    printf("undo during draw: count %d -> %d, state=%d, next=%d\n",
+           before, g_annCount, g_ov.state, g_numberNext);
+    TestCheck(g_annCount == before, "undo: ignored while ST_DRAW");
+    TestCheck(RectEq(g_ann[0].rc, doneRc),
+              "undo: previous annot not rewritten while ST_DRAW");
+
+    g_ov.state = ST_NEW;                   /* 其它拖拽态同样忽略 */
+    UndoOne();
+    TestCheck(g_annCount == before, "undo: ignored while ST_NEW");
+
+    g_ov.state = ST_MOVE;
+    UndoOne();
+    TestCheck(g_annCount == before, "undo: ignored while ST_MOVE");
+
+    g_ov.state = ST_RESIZE;
+    UndoOne();
+    TestCheck(g_annCount == before, "undo: ignored while ST_RESIZE");
+    TestCheck(g_numberNext == 3, "undo: number counter untouched when ignored");
+
+    g_ov.state  = saveState;
+    g_ov.hwnd   = saveHwnd;
+    g_ov.hasSel = saveHasSel;
+    g_ov.sel    = saveSel;
+    g_annCount  = saveCount;
+    g_numberNext = saveNext;
+}
+
+/* 正常提交后撤销：计数减一；只有撤掉的确实是序号，编号才回退 */
+void TestUndoAfterCommit(void)
+{
+    int  saveCount = g_annCount;
+    int  saveNext  = g_numberNext;
+    int  saveState = g_ov.state;
+    HWND saveHwnd  = g_ov.hwnd;
+
+    g_ov.hwnd    = NULL;
+    g_ov.state   = ST_SELECTED;
+    g_numberNext = 1;
+    g_annCount   = 0;
+
+    Annot *num = &g_ann[g_annCount++];
+    ZeroMemory(num, sizeof(*num));
+    num->kind  = AN_NUMBER;
+    num->color = ANN_COLOR;
+    num->x     = 50;
+    num->y     = 50;
+    num->fontH = 24;
+    lstrcpynW(num->text, L"1", 256);
+    g_numberNext = 2;
+
+    Annot *rect = &g_ann[g_annCount++];
+    ZeroMemory(rect, sizeof(*rect));
+    rect->kind  = AN_RECT;
+    rect->color = ANN_COLOR;
+    rect->rc    = RectNorm(60, 60, 160, 160);
+
+    UndoOne();                             /* 撤掉矩形：编号不回退 */
+    printf("undo after commit: count=%d next=%d\n", g_annCount, g_numberNext);
+    TestCheck(g_annCount == 1, "undo: committed annot removed");
+    TestCheck(g_numberNext == 2, "undo: non-number undo keeps number counter");
+
+    UndoOne();                             /* 撤掉序号：编号退回 */
+    TestCheck(g_annCount == 0 && g_numberNext == 1,
+              "undo: number counter rolls back with number annot");
+
+    UndoOne();                             /* 空栈无副作用 */
+    TestCheck(g_annCount == 0 && g_numberNext == 1, "undo: empty stack is a no-op");
+
+    g_ov.state   = saveState;
+    g_ov.hwnd    = saveHwnd;
+    g_annCount   = saveCount;
+    g_numberNext = saveNext;
+}
+
+/* 字面测量与字面绘制必须一致：& 不是助记符前缀，宽度差不应超过 1px */
+void TestTextPrefixMeasure(void)
+{
+    TestSurface s;
+    if (!TestSurfaceCreate(&s, 64, 64)) {
+        TestCheck(FALSE, "text prefix: surface");
+        return;
+    }
+
+    const WCHAR *samples[] = { L"R&D", L"A&B", L"A&&B" };
+    for (int i = 0; i < (int)(sizeof(samples) / sizeof(samples[0])); i++) {
+        RECT r;
+        r.left = 0; r.top = 0; r.right = 0; r.bottom = 0;
+        DrawTextW(s.dc, samples[i], -1, &r,
+                  DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+        int wDraw = r.right - r.left;
+
+        SIZE sz;
+        ZeroMemory(&sz, sizeof(sz));
+        GetTextExtentPoint32W(s.dc, samples[i], lstrlenW(samples[i]), &sz);
+        int diff = wDraw - sz.cx;
+        if (diff < 0) diff = -diff;
+        printf("text prefix: %ls draw=%d extent=%d diff=%d\n",
+               samples[i], wDraw, (int)sz.cx, diff);
+        TestCheck(diff <= 1, "text prefix: literal measure matches literal draw");
+    }
+
+    TestSurfaceDestroy(&s);
 }
 
 /* 预热：先把各子系统的一次性系统缓存（EDIT 控件内部对象、GDI+ 全局对象等）
