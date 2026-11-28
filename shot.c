@@ -2344,7 +2344,9 @@ static void TextCancel(void);
 
 /* 输入框统一销毁出口：先把控件销毁，再释放它的字体。
  * WM_SETFONT 只是把句柄存进控件、不会复制字体对象，
- * 控件还活着的时候 DeleteObject 会让后续绘制/重绘拿到失效句柄。 */
+ * 控件还活着的时候 DeleteObject 会让后续绘制/重绘拿到失效句柄。
+ * 控件没了就不存在编辑态，所以 g_editEditing 一并归 -1，
+ * 保证 g_edit / g_editFont / g_editEditing 三者永远同步。 */
 static void TextEditDestroy(void)
 {
     if (g_edit) {
@@ -2356,6 +2358,7 @@ static void TextEditDestroy(void)
         DeleteObject(g_editFont);
         g_editFont = NULL;
     }
+    g_editEditing = -1;
 }
 
 static void TextCommit(void)
@@ -2365,13 +2368,21 @@ static void TextCommit(void)
     WCHAR buf[256] = {0};
     GetWindowTextW(g_edit, buf, 256);
 
-    TextEditDestroy();                     /* 控件和字体一起收掉 */
+    int editing = g_editEditing;           /* 销毁前记下编辑目标 */
+    TextEditDestroy();                     /* 控件、字体、编辑态一起收掉 */
     if (g_ov.hwnd) SetFocus(g_ov.hwnd);
 
-    int editing = g_editEditing;
-    g_editEditing = -1;
+    /* 编辑目标可能已经被撤销 / 重新框选清掉（编辑会话还没收口）。
+     * 这时绝不能退化成"新建"，否则会用旧坐标把刚删掉的文字复活，
+     * 或者按旧下标覆盖无关标注 —— 直接丢弃这次提交。 */
+    if (editing >= 0 && editing >= g_annCount) {
+        QSLog("text edit stale: idx=%d n=%d, commit dropped", editing, g_annCount);
+        MosaicEpochBump();
+        OverlayRedraw();
+        return;
+    }
 
-    if (editing >= 0 && editing < g_annCount) {
+    if (editing >= 0) {
         /* 二次编辑：原地改内容；清空则把这整条删掉 */
         if (buf[0]) {
             lstrcpynW(g_ann[editing].text, buf, 256);
@@ -2401,8 +2412,7 @@ static void TextCommit(void)
 static void TextCancel(void)
 {
     if (!g_edit) return;
-    g_editEditing = -1;
-    TextEditDestroy();
+    TextEditDestroy();                     /* 控件、字体、编辑态一起收掉 */
     if (g_ov.hwnd) SetFocus(g_ov.hwnd);
     OverlayRedraw();
 }
@@ -3042,6 +3052,9 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 g_ov.state = ST_MOVE;
                 QSLog("overlay: move selection");
             } else {
+                /* 重新框选会清空标注：旧的下标/坐标立刻失效，
+                 * 未落定的文字必须先取消，否则提交时会复活已清掉的文字 */
+                if (g_edit) TextCancel();
                 g_ov.state  = ST_NEW;
                 g_ov.hasSel = TRUE;
                 g_ov.sel    = RectNorm(x, y, x, y);
@@ -3050,6 +3063,7 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 QSLog("overlay: new selection (clicked outside)");
             }
         } else {
+            if (g_edit) TextCancel();
             g_ov.state  = ST_NEW;
             g_ov.hasSel = TRUE;
             g_ov.sel    = RectNorm(x, y, x, y);
@@ -3978,6 +3992,187 @@ static void TestTextLifecycle(HWND parent)
     OverlayReleaseAll();
     TestCheck(hadEdit && !g_edit && !g_editFont, "teardown with editor open");
     g_ov.hwnd = NULL;
+}
+
+/* ------------------------------------------------ 文字编辑会话收口用例 */
+
+/* 这三个用例由主 Agent 统一在 RunStabilityTest 里注册。
+ * 这里显式给原型 + 外部链接，避免"已定义未使用"在 -Wall 下报警告。 */
+void TestTextEditStaleCommit(HWND parent);
+void TestTextEditReselectLoop(HWND parent);
+void TestTextEditEscEnter(HWND parent);
+
+/* 把 g_ov 指到一个能承载 EDIT 子控件的父窗口上，并准备选区/缓冲，
+ * 让 TextStart 的坐标钳制和 OverlayRedraw 走真实路径。 */
+static BOOL TextEditTestBegin(HWND parent)
+{
+    if (g_edit) TextCancel();
+    TestOverlayEnsureGdi();
+    g_ov.hwnd = parent;
+    g_ov.vx = 0; g_ov.vy = 0;
+    g_ov.vw = 640; g_ov.vh = 480;
+    g_ov.hasSel = TRUE;
+    g_ov.state = ST_SELECTED;
+    g_ov.sel.left = 0; g_ov.sel.top = 0;
+    g_ov.sel.right = 640; g_ov.sel.bottom = 480;
+    g_annCount = 0;
+    g_editX = g_editY = 0;
+    return OvAllocBuffers(g_ov.vw, g_ov.vh);
+}
+
+/* 恢复到用例开始前的全局状态：不留输入框、不留标注、不留缓冲 */
+static void TextEditTestEnd(void)
+{
+    if (g_edit) TextCancel();
+    g_annCount  = 0;
+    g_editX     = g_editY = 0;
+    g_ov.state  = ST_IDLE;
+    g_ov.hasSel = FALSE;
+    if (GetCapture() == g_ov.hwnd) ReleaseCapture();
+    FreeCapture();
+    g_ov.hwnd = NULL;
+}
+
+/* EDIT 控件的 EditProc 用 PostMessage 通知提交/取消，这里取出来就地派发，
+ * 返回处理掉的消息号（0 表示没等到）。 */
+static UINT TextEditTestPumpEditMsg(HWND parent)
+{
+    MSG msg;
+    for (int i = 0; i < 100; i++) {
+        if (PeekMessageW(&msg, parent, WM_EDIT_COMMIT, WM_EDIT_CANCEL, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+            return (UINT)msg.message;
+        }
+        Sleep(1);
+    }
+    return 0;
+}
+
+/* 编辑目标被撤销/清空之后，提交必须丢弃，不能按旧坐标复活文字 */
+void TestTextEditStaleCommit(HWND parent)
+{
+    if (!TextEditTestBegin(parent)) {
+        TestCheck(FALSE, "stale: alloc buffers");
+        g_ov.hwnd = NULL;
+        return;
+    }
+
+    /* 1) 先正常落一条文字，再二次编辑它，然后模拟撤销把标注删掉 */
+    TextStart(40, 40);
+    BOOL seeded = (g_edit != NULL);
+    if (seeded) {
+        SetWindowTextW(g_edit, L"不应复活");
+        TextCommit();
+    }
+    TestCheck(seeded && g_annCount == 1 && g_ann[0].kind == AN_TEXT,
+              "stale: seed one text annot");
+    if (g_annCount != 1) { TextEditTestEnd(); TestCheck(FALSE, "stale: commit dropped, no text revived"); return; }
+
+    int ex = g_ann[0].x, ey = g_ann[0].y;
+    TextStart(ex + 2, ey + 2);                       /* 点在文字上 → 二次编辑 */
+    BOOL reopened = (g_edit != NULL && g_editEditing == 0);
+    if (g_edit) SetWindowTextW(g_edit, L"提交也不该出现");
+
+    g_annCount--;                                    /* 模拟撤销：标注没了，编辑会话还在 */
+    TextCommit();
+    TestCheck(reopened && g_annCount == 0 && g_edit == NULL &&
+              g_editEditing == -1 && g_editFont == NULL,
+              "stale: commit dropped, no text revived");
+
+    /* 2) 真实消息路径：编辑未落定就点选区外重新框选（会清空标注） */
+    TextStart(40, 40);
+    if (g_edit) {
+        SetWindowTextW(g_edit, L"重新框选前的文字");
+        TextCommit();
+    }
+    BOOL haveOld = (g_annCount == 1);
+    if (haveOld) TextStart(g_ann[0].x + 2, g_ann[0].y + 2);
+
+    g_ov.state = ST_SELECTED;
+    g_ov.sel.left = 10;   g_ov.sel.top = 10;
+    g_ov.sel.right = 260; g_ov.sel.bottom = 260;
+    SendMessageW(parent, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(600, 450));
+    BOOL noEdit = (g_edit == NULL && g_editFont == NULL && g_editEditing == -1);
+    TextCommit();                                    /* 之后再按回车也不能复活 */
+    TestCheck(haveOld && noEdit && g_annCount == 0,
+              "reselect: editing cancelled before annots cleared");
+
+    TextEditTestEnd();
+}
+
+/* 反复"开始输入 → 取消 → 清空标注"：状态必须归零，GDI 不增长 */
+void TestTextEditReselectLoop(HWND parent)
+{
+    if (!TextEditTestBegin(parent)) {
+        TestCheck(FALSE, "reselect loop: alloc buffers");
+        g_ov.hwnd = NULL;
+        return;
+    }
+
+    /* 预热：EDIT 控件首次创建的一次性系统缓存不参与增量统计 */
+    g_annCount = 0;
+    TextStart(20, 20);
+    TextCancel();
+
+    DWORD g0 = GdiCount();
+    int fails = 0;
+    for (int i = 0; i < 100; i++) {
+        TextStart(20 + (i % 40), 20 + (i % 30));
+        if (!g_edit) { fails++; continue; }
+        SetWindowTextW(g_edit, L"未落定");
+        TextCancel();                                /* 取消编辑会话 */
+        g_annCount = 0;                              /* 再清空标注（等价于重新框选） */
+        if (g_edit || g_editFont || g_editEditing != -1) fails++;
+    }
+    g_annCount = 0;
+    DWORD g1 = GdiCount();
+    printf("reselect: 100x start/cancel/clear, gdi %lu -> %lu, fails=%d\n", g0, g1, fails);
+    TestCheck(fails == 0, "reselect: edit state fully reset 100x");
+    TestCheck(g1 <= g0 + 2, "reselect loop gdi stable");
+    TestCheck(g_edit == NULL && g_editEditing == -1 && g_editFont == NULL,
+              "reselect: globals back to idle");
+
+    TextEditTestEnd();
+}
+
+/* Enter 提交 / Esc 取消两条键盘路径（走 EditProc 的真实消息） */
+void TestTextEditEscEnter(HWND parent)
+{
+    if (!TextEditTestBegin(parent)) {
+        TestCheck(FALSE, "esc/enter: alloc buffers");
+        g_ov.hwnd = NULL;
+        return;
+    }
+
+    TextStart(40, 40);
+    BOOL opened = (g_edit != NULL);
+    if (opened) {
+        SetWindowTextW(g_edit, L"回车提交");
+        SendMessageW(g_edit, WM_KEYDOWN, VK_RETURN, 0);
+    }
+    UINT m1 = opened ? TextEditTestPumpEditMsg(parent) : 0;
+    TestCheck(opened && m1 == WM_EDIT_COMMIT && g_edit == NULL && g_editFont == NULL &&
+              g_editEditing == -1 && g_annCount == 1 && g_ann[0].kind == AN_TEXT &&
+              lstrcmpW(g_ann[0].text, L"回车提交") == 0,
+              "esc/enter: Enter commits new text");
+
+    if (g_annCount == 1) {
+        TextStart(g_ann[0].x + 2, g_ann[0].y + 2);
+        BOOL reopened = (g_edit != NULL && g_editEditing == 0);
+        if (reopened) {
+            SetWindowTextW(g_edit, L"这次不生效");
+            SendMessageW(g_edit, WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+        UINT m2 = reopened ? TextEditTestPumpEditMsg(parent) : 0;
+        TestCheck(reopened && m2 == WM_EDIT_CANCEL && g_edit == NULL &&
+                  g_editFont == NULL && g_editEditing == -1 && g_annCount == 1 &&
+                  lstrcmpW(g_ann[0].text, L"回车提交") == 0,
+                  "esc/enter: Esc cancels edit and keeps old text");
+    } else {
+        TestCheck(FALSE, "esc/enter: Esc cancels edit and keeps old text");
+    }
+
+    TextEditTestEnd();
 }
 
 static void FillTestPattern(void)
