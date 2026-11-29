@@ -49,6 +49,12 @@
 #define MENU_AUTOSTART   3
 #define MENU_OPENDIR     4
 #define MENU_EXIT        5
+#define MENU_DELAY_2     6
+#define MENU_DELAY_5     7
+#define MENU_DELAY_10    8
+#define MENU_DELAY_CANCEL 9
+#define MENU_PICKER      10
+#define MENU_PIN_CLOSE_ALL 11
 #define MENU_HK_BASE     100        /* 100..103 预设热键 */
 
 #define REG_PATH         L"Software\\QuickShot"
@@ -1608,6 +1614,7 @@ static BOOL BuildUniqueShotPath(const WCHAR *dir, WCHAR *out, DWORD cch)
 /* ---------------------------------------------------------------- 提示气泡 */
 
 static void CancelDelayedCapture(void);
+static void PickerStart(void);
 static void DelayOnTick(void);
 
 static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -1720,25 +1727,26 @@ static int g_pressBtn = -1;    /* 工具条上被按住的按钮 */
 
 static void OverlayGdiInit(void)
 {
-    g_brHandle     = CreateSolidBrush(RGB(255, 255, 255));
-    g_brHandleEdge = CreateSolidBrush(RGB(0, 153, 255));
-    g_brLabelBg    = CreateSolidBrush(RGB(18, 18, 18));
-    g_brTbBg       = CreateSolidBrush(RGB(250, 250, 250));
-    g_brTbBorder   = CreateSolidBrush(RGB(150, 150, 150));
-    g_brTbHover    = CreateSolidBrush(RGB(226, 238, 250));
-    g_brTbActive   = CreateSolidBrush(RGB(198, 224, 250));
-    g_penSel       = CreatePen(PS_SOLID, 1, RGB(0, 153, 255));
-    g_penOuter     = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
-    g_penSep       = CreatePen(PS_SOLID, 1, RGB(205, 205, 205));
-    g_penOk        = CreatePen(PS_SOLID, 2, RGB(34, 150, 80));
-    g_penNo        = CreatePen(PS_SOLID, 2, RGB(200, 60, 60));
+    /* 幂等：重复进入截图会话时不能覆盖已有全局对象，否则旧句柄无人释放 */
+    if (!g_brHandle)     g_brHandle     = CreateSolidBrush(RGB(255, 255, 255));
+    if (!g_brHandleEdge) g_brHandleEdge = CreateSolidBrush(RGB(0, 153, 255));
+    if (!g_brLabelBg)    g_brLabelBg    = CreateSolidBrush(RGB(18, 18, 18));
+    if (!g_brTbBg)       g_brTbBg       = CreateSolidBrush(RGB(250, 250, 250));
+    if (!g_brTbBorder)   g_brTbBorder   = CreateSolidBrush(RGB(150, 150, 150));
+    if (!g_brTbHover)    g_brTbHover    = CreateSolidBrush(RGB(226, 238, 250));
+    if (!g_brTbActive)   g_brTbActive   = CreateSolidBrush(RGB(198, 224, 250));
+    if (!g_penSel)       g_penSel       = CreatePen(PS_SOLID, 1, RGB(0, 153, 255));
+    if (!g_penOuter)     g_penOuter     = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+    if (!g_penSep)       g_penSep       = CreatePen(PS_SOLID, 1, RGB(205, 205, 205));
+    if (!g_penOk)        g_penOk        = CreatePen(PS_SOLID, 2, RGB(34, 150, 80));
+    if (!g_penNo)        g_penNo        = CreatePen(PS_SOLID, 2, RGB(200, 60, 60));
 }
 
 /* 自检用：确保工具条/选框的全局 GDI 对象存在。
  * 应用里由捕获入口（OverlayGdiInit）负责，自检里没有走那条路径，需要显式补齐。 */
 static void TestOverlayEnsureGdi(void)
 {
-    if (!g_penSel) OverlayGdiInit();
+    if (!g_penSel || !g_brHandle) OverlayGdiInit();
 }
 
 static void OverlayGdiFree(void)
@@ -3522,6 +3530,8 @@ static void StartCapture(void)
 {
     QSLog("StartCapture: enter, existing hwnd=%p", (void *)g_ov.hwnd);
     if (g_ov.hwnd) return;                  /* 已在截图 */
+    /* 托盘/菜单/热键直接截图时，先撤掉倒计时气泡，避免把它拍进图里 */
+    if (g_delayActive) CancelDelayedCapture();
     if (!CaptureVirtualScreen()) {
         QSLog("StartCapture: CaptureVirtualScreen FAILED");
         ToastShowAt(L"截图失败", 0, 0);
@@ -3712,9 +3722,11 @@ static void ShowTrayMenu(void)
 {
     HMENU m = CreatePopupMenu();
     HMENU hk = CreatePopupMenu();
-    if (!m || !hk) {
+    HMENU dl = CreatePopupMenu();
+    if (!m || !hk || !dl) {
         if (m) DestroyMenu(m);
         if (hk) DestroyMenu(hk);
+        if (dl) DestroyMenu(dl);
         return;
     }
     for (int i = 0; i < PRESET_COUNT; i++) {
@@ -3724,12 +3736,22 @@ static void ShowTrayMenu(void)
     }
 
     AppendMenuW(m, MF_STRING, MENU_SHOT, L"截图");
+    AppendMenuW(dl, MF_STRING, MENU_DELAY_2,  L"2 秒");
+    AppendMenuW(dl, MF_STRING, MENU_DELAY_5,  L"5 秒");
+    AppendMenuW(dl, MF_STRING, MENU_DELAY_10, L"10 秒");
+    AppendMenuW(dl, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(dl, MF_STRING | (g_delayActive ? 0 : MF_GRAYED),
+                MENU_DELAY_CANCEL, L"取消倒计时");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)dl, L"延迟截图");
+    AppendMenuW(m, MF_STRING, MENU_PICKER, L"屏幕取色");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_saveFile ? MF_CHECKED : 0), MENU_SAVEFILE,
                 L"同时保存到文件");
     AppendMenuW(m, MF_STRING | (IsAutoStart() ? MF_CHECKED : 0), MENU_AUTOSTART,
                 L"开机自动启动");
     AppendMenuW(m, MF_STRING, MENU_OPENDIR, L"打开保存目录");
+    AppendMenuW(m, MF_STRING | (g_pinCount > 0 ? 0 : MF_GRAYED),
+                MENU_PIN_CLOSE_ALL, L"关闭全部钉图");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)hk, L"快捷键");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, MENU_EXIT, L"退出");
@@ -3825,6 +3847,15 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             SetAutoStart(!IsAutoStart());
         } else if (id == MENU_OPENDIR) {
             ShellExecuteW(NULL, L"open", g_saveDir, NULL, NULL, SW_SHOWNORMAL);
+        } else if (id >= MENU_DELAY_2 && id <= MENU_DELAY_10) {
+            static const int secs[] = { 2, 5, 10 };
+            StartDelayedCapture(secs[id - MENU_DELAY_2]);
+        } else if (id == MENU_DELAY_CANCEL) {
+            CancelDelayedCapture();
+        } else if (id == MENU_PICKER) {
+            PickerStart();
+        } else if (id == MENU_PIN_CLOSE_ALL) {
+            PinDestroyAll();
         } else if (id == MENU_EXIT) {
             DestroyWindow(h);
         } else if (id >= MENU_HK_BASE && id < MENU_HK_BASE + PRESET_COUNT) {
@@ -4076,6 +4107,11 @@ static LRESULT CALLBACK PickerProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
     case WM_TIMER:
         if (wp == PICKER_TIMER_ID) {
+            /* WS_EX_NOACTIVATE 下收不到 WM_KEYDOWN，用异步键状态补 Esc 退出 */
+            if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+                PickerStop();
+                return 0;
+            }
             POINT pt;
             GetCursorPos(&pt);
             COLORREF c;
@@ -5717,6 +5753,8 @@ static void TestDelayedCaptureExpire(void)
     }
     TestCheck(g_ov.hwnd == NULL, "delay expire: overlay cleaned up");
     TestCheck(g_delayActive == FALSE, "delay expire: no countdown left behind");
+    OverlayReleaseAll();                   /* 兜底：延迟截图创建的会话资源必须归零 */
+    printf("delay expire: gdi after release=%lu\n", GdiCount());
 }
 
 /* GDI 句柄生命周期：选入/恢复/释放的成功与失败分支、临时字体与画笔循环 */
@@ -7243,6 +7281,16 @@ static int RunStabilityTest(void)
     TestGdiCapacityArrayBounds();
     TestAnnotationLoop1000();
 
+    /* V1 新功能：钉图增强 / 取色器 / 延迟截图 */
+    TestPinZoomMath();
+    TestPinListLifecycle();
+    TestPinStyleToggle();
+    TestColorToHex();
+    TestPickerSampleDib();
+    TestPickerLifecycle();
+    TestDelayedCaptureState();
+    TestDelayedCaptureExpire();            /* 会真正启动一次截图，必须放在最后 */
+
     TestGdiLifecycle();
     TestTextAnnotSelectFailure();
     TestBitmapDeleteFailure();
@@ -7260,6 +7308,8 @@ static int RunStabilityTest(void)
     DestroyWindow(g_hMsgWnd);
     g_hMsgWnd = NULL;
     OverlayReleaseAll();
+    PickerStop();                          /* 兜底：取色器资源 */
+    PinDestroyAll();                       /* 兜底：所有钉图窗口 */
     FreeGlobalFonts();                     /* 与生产退出路径保持一致，避免自检漏掉全局字体 */
 
     DWORD g1 = GdiCount();
@@ -7454,6 +7504,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show)
 
     HotkeyUnregisterActive();
     OverlayReleaseAll();                   /* 业务窗口与所有 DC 先销毁 */
+    PickerStop();                          /* 取色器窗口与放大镜资源 */
+    PinDestroyAll();                       /* 所有钉图窗口与 DIB */
     FreeGlobalFonts();
     /* DC 与全局 GDI 对象都销毁后再做最后一次延迟释放，并报告无法释放的残留 */
     GdiDeferReleaseAll();
