@@ -3653,6 +3653,343 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
+/* ---------------------------------------------------------------- 屏幕取色器 */
+
+/* 常驻小窗：实时显示鼠标下的颜色、RGB/HEX 文本和 8x 局部放大镜。
+ * 窗口带 WS_EX_NOACTIVATE，点一下不抢焦点；左键复制 HEX 并退出，右键/Esc 取消。
+ * 窗口类、timer、屏幕 DC 和放大镜缓冲都在 PickerStart 里惰性建立，
+ * 不进 WinMain 的启动流程。 */
+
+#define PICKER_CLASS      L"QS_Picker"
+#define PICKER_TIMER_ID   1
+#define PICKER_TIMER_MS   50
+#define PICKER_SRC        15      /* 放大镜源区域边长（像素） */
+#define PICKER_DEF_ZOOM   8
+#define PICKER_PAD        10
+#define PICKER_W         240
+#define PICKER_H         170
+
+static HWND      g_pickerHwnd;
+static HDC       g_pickerScreenDc;     /* 缓存的屏幕 DC：取色和放大镜都从这儿读 */
+static HDC       g_pickerMemDc;        /* 放大镜中间缓冲，避免每帧直接拉伸闪烁 */
+static HBITMAP   g_pickerDib;
+static HGDIOBJ   g_pickerOldBmp;       /* 选入前 mem DC 的原位图，删 DIB 之前必须选回 */
+static UINT_PTR  g_pickerTimer;        /* SetTimer 返回值，0 = 未启动 */
+static COLORREF  g_pickerColor;
+static int       g_pickerZoom = PICKER_DEF_ZOOM;
+
+/* COLORREF 的字节序是 0x00BBGGRR，写 HEX 时必须按 RGB 反着取 */
+static BOOL ColorToHex(COLORREF c, WCHAR *out, int cch)
+{
+    static const WCHAR digits[] = L"0123456789ABCDEF";
+
+    if (!out || cch < 8) return FALSE;     /* "#RRGGBB" + 结尾 0 */
+
+    out[0] = L'#';
+    out[1] = digits[(c >> 4)  & 0x0F];     /* R 高 */
+    out[2] = digits[c & 0x0F];             /* R 低 */
+    out[3] = digits[(c >> 12) & 0x0F];     /* G 高 */
+    out[4] = digits[(c >> 8)  & 0x0F];     /* G 低 */
+    out[5] = digits[(c >> 20) & 0x0F];     /* B 高 */
+    out[6] = digits[(c >> 16) & 0x0F];     /* B 低 */
+    out[7] = 0;
+    return TRUE;
+}
+
+/* 通用采样：越界/无效像素时 GetPixel 返回 CLR_INVALID，必须当成失败 */
+static BOOL PickerSampleFromDC(HDC dc, int x, int y, COLORREF *out)
+{
+    if (!dc || !out) return FALSE;
+
+    COLORREF c = GetPixel(dc, x, y);
+    if (c == CLR_INVALID) return FALSE;
+    *out = c;
+    return TRUE;
+}
+
+static BOOL PickerSampleAt(POINT pt, COLORREF *out)
+{
+    return PickerSampleFromDC(g_pickerScreenDc, pt.x, pt.y, out);
+}
+
+/* 释放放大镜缓冲和屏幕 DC。顺序：内存 DC/位图 → 屏幕 DC（timer 由调用方先 kill）。
+ * 重复调用安全；位图删除失败时保留句柄等下一次重试。 */
+static void PickerReleaseResources(void)
+{
+    if (g_pickerMemDc) {
+        if (g_pickerOldBmp) {
+            GdiRestore(g_pickerMemDc, g_pickerOldBmp, "picker dib");
+            g_pickerOldBmp = NULL;
+        }
+        DeleteDC(g_pickerMemDc);
+        g_pickerMemDc = NULL;
+        GdiFlushDeferred();                /* DC 已销毁，挂起的旧对象可以真正释放 */
+    }
+    if (g_pickerDib && GdiDiscardBitmap(g_pickerDib)) g_pickerDib = NULL;
+    if (g_pickerScreenDc) {
+        ReleaseDC(NULL, g_pickerScreenDc);
+        g_pickerScreenDc = NULL;
+    }
+}
+
+/* HEX 写入剪贴板。OpenClipboard 失败（被别的程序占用）就放弃，不重试太久。 */
+static void PickerCopyCurrent(void)
+{
+    WCHAR hex[8];
+    if (!ColorToHex(g_pickerColor, hex, 8)) return;
+
+    BOOL ok = FALSE;
+    for (int attempt = 0; attempt < 5 && !ok; attempt++) {
+        if (!OpenClipboard(g_pickerHwnd)) { Sleep(10); continue; }
+        if (!EmptyClipboard()) { CloseClipboard(); Sleep(10); continue; }
+
+        size_t bytes = (size_t)(lstrlenW(hex) + 1) * sizeof(WCHAR);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (hMem) {
+            void *p = GlobalLock(hMem);
+            if (p) {
+                memcpy(p, hex, bytes);
+                GlobalUnlock(hMem);
+                if (SetClipboardData(CF_UNICODETEXT, hMem)) ok = TRUE;
+            }
+            if (!ok) GlobalFree(hMem);     /* 只有 Set 成功才把所有权交给系统 */
+        }
+        CloseClipboard();
+        if (!ok) Sleep(10);
+    }
+    QSLog("picker: copy %ls -> %s", hex, ok ? "ok" : "FAIL");
+}
+
+static void PickerDraw(HDC dc)
+{
+    if (!dc) return;
+
+    RECT full = { 0, 0, PICKER_W, PICKER_H };
+    HBRUSH bg = CreateSolidBrush(RGB(32, 32, 32));
+    if (bg) { FillRect(dc, &full, bg); DeleteObject(bg); }
+
+    POINT pt = { 0, 0 };
+    GetCursorPos(&pt);
+
+    int magX  = PICKER_PAD;
+    int magY  = PICKER_PAD;
+    int zoomW = PICKER_SRC * g_pickerZoom;
+
+    /* 15x15 源区域放大 8x：先拉伸进内存 DC，再整块贴到窗口，避免逐帧闪烁 */
+    BOOL drawn = FALSE;
+    if (g_pickerScreenDc && g_pickerMemDc && g_pickerDib) {
+        int oldMode = SetStretchBltMode(g_pickerMemDc, COLORONCOLOR);
+        BOOL stretchOk = StretchBlt(g_pickerMemDc, 0, 0, zoomW, zoomW,
+                                    g_pickerScreenDc,
+                                    pt.x - PICKER_SRC / 2, pt.y - PICKER_SRC / 2,
+                                    PICKER_SRC, PICKER_SRC, SRCCOPY);
+        SetStretchBltMode(g_pickerMemDc, oldMode);
+        if (stretchOk) drawn = BitBlt(dc, magX, magY, zoomW, zoomW, g_pickerMemDc, 0, 0, SRCCOPY);
+    }
+
+    SetBkMode(dc, TRANSPARENT);
+
+    if (drawn) {
+        /* 中心像素标记：放大后每个源像素占 zoom x zoom，中心格位置固定 */
+        int cell = g_pickerZoom;
+        int cx = magX + (PICKER_SRC / 2) * cell;
+        int cy = magY + (PICKER_SRC / 2) * cell;
+        HBRUSH mark = CreateSolidBrush(RGB(255, 255, 255));
+        if (mark) {
+            RECT cr = { cx, cy, cx + cell, cy + cell };
+            FrameRect(dc, &cr, mark);
+            DeleteObject(mark);
+        }
+        HBRUSH inner = CreateSolidBrush(RGB(0, 0, 0));
+        if (inner) {
+            RECT cr = { cx + 1, cy + 1, cx + cell - 1, cy + cell - 1 };
+            FrameRect(dc, &cr, inner);
+            DeleteObject(inner);
+        }
+    } else {
+        SetTextColor(dc, RGB(200, 120, 120));
+        RECT er = { magX, magY, magX + zoomW, magY + zoomW };
+        DrawTextW(dc, L"无法读取屏幕", -1, &er,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    HBRUSH magEdge = CreateSolidBrush(RGB(180, 180, 180));
+    if (magEdge) {
+        RECT mr = { magX - 1, magY - 1, magX + zoomW + 1, magY + zoomW + 1 };
+        FrameRect(dc, &mr, magEdge);
+        DeleteObject(magEdge);
+    }
+
+    /* 右侧：色块 + HEX + RGB */
+    int swX = magX + zoomW + PICKER_PAD;
+    int swY = magY;
+    int swW = PICKER_W - swX - PICKER_PAD;
+    int swH = 62;
+    RECT sr = { swX, swY, swX + swW, swY + swH };
+
+    HBRUSH cb = CreateSolidBrush(g_pickerColor);
+    if (cb) { FillRect(dc, &sr, cb); DeleteObject(cb); }
+    HBRUSH swEdge = CreateSolidBrush(RGB(210, 210, 210));
+    if (swEdge) { FrameRect(dc, &sr, swEdge); DeleteObject(swEdge); }
+
+    WCHAR hex[8];
+    ColorToHex(g_pickerColor, hex, 8);
+    WCHAR rgbText[64];
+    wsprintfW(rgbText, L"RGB  %d, %d, %d",
+              GetRValue(g_pickerColor), GetGValue(g_pickerColor), GetBValue(g_pickerColor));
+
+    SetTextColor(dc, RGB(238, 238, 238));
+    RECT tr = { swX, swY + swH + 8, PICKER_W - PICKER_PAD, swY + swH + 30 };
+    DrawTextW(dc, hex, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    tr.top += 22; tr.bottom += 22;
+    DrawTextW(dc, rgbText, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+
+    SetTextColor(dc, RGB(160, 160, 160));
+    RECT hr = { PICKER_PAD, magY + zoomW + 8, PICKER_W - PICKER_PAD, magY + zoomW + 8 + 18 };
+    DrawTextW(dc, L"左键复制 HEX · 右键/Esc 退出", -1, &hr,
+              DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void PickerStop(void)
+{
+    if (g_pickerHwnd) {
+        if (g_pickerTimer) { KillTimer(g_pickerHwnd, PICKER_TIMER_ID); g_pickerTimer = 0; }
+        DestroyWindow(g_pickerHwnd);       /* WM_DESTROY 里再兜一次清理 */
+    }
+    PickerReleaseResources();              /* 窗口没建出来时的兜底 */
+    g_pickerHwnd  = NULL;
+    g_pickerTimer = 0;
+}
+
+static LRESULT CALLBACK PickerProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;                          /* WM_PAINT 整窗重绘，别先刷一遍背景 */
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        PickerDraw(dc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+
+    case WM_TIMER:
+        if (wp == PICKER_TIMER_ID) {
+            POINT pt;
+            GetCursorPos(&pt);
+            COLORREF c;
+            if (PickerSampleAt(pt, &c)) g_pickerColor = c;
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        PickerCopyCurrent();
+        PickerStop();
+        return 0;
+
+    case WM_RBUTTONUP:
+        PickerStop();
+        return 0;
+
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) PickerStop();
+        return 0;
+
+    case WM_DESTROY:
+        if (g_pickerTimer) { KillTimer(h, PICKER_TIMER_ID); g_pickerTimer = 0; }
+        PickerReleaseResources();
+        if (g_pickerHwnd == h) g_pickerHwnd = NULL;
+        QSLog("picker: stopped");
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static BOOL PickerRegisterClass(void)
+{
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = PickerProc;
+    wc.hInstance     = g_hInst;
+    wc.hCursor       = LoadCursorW(NULL, IDC_CROSS);
+    wc.lpszClassName = PICKER_CLASS;
+
+    if (RegisterClassExW(&wc)) return TRUE;
+    /* 已注册过（重复启动 / 多实例）不算失败 */
+    return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+/* 由主 Agent 接到菜单/热键上；本文件内暂未调用，用 unused 避免 -Wall 告警 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void PickerStart(void)
+{
+    if (g_pickerHwnd) return;              /* 已在取色中：重复调用直接忽略 */
+
+    if (!PickerRegisterClass()) {
+        QSLog("picker: RegisterClassExW FAIL err=%lu", GetLastError());
+        return;
+    }
+
+    /* 资源一次性建齐；任何一步失败都整体回滚，下次调用可以重试 */
+    if (!g_pickerScreenDc) g_pickerScreenDc = GetDC(NULL);
+    if (!g_pickerScreenDc) { QSLog("picker: GetDC(NULL) FAIL"); return; }
+
+    int zoomW = PICKER_SRC * g_pickerZoom;
+    g_pickerMemDc = CreateCompatibleDC(g_pickerScreenDc);
+    if (!g_pickerMemDc) { PickerReleaseResources(); return; }
+
+    g_pickerDib = CreateCompatibleBitmap(g_pickerScreenDc, zoomW, zoomW);
+    if (!g_pickerDib) { PickerReleaseResources(); return; }
+
+    HGDIOBJ old = NULL;
+    if (!GdiSelect(g_pickerMemDc, g_pickerDib, &old)) {
+        PickerReleaseResources();
+        return;
+    }
+    g_pickerOldBmp = old;
+
+    POINT pt;
+    GetCursorPos(&pt);
+    COLORREF c;
+    if (PickerSampleAt(pt, &c)) g_pickerColor = c;
+
+    int x = pt.x + 20, y = pt.y + 20;
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (x + PICKER_W > vx + vw - 8) x = pt.x - PICKER_W - 20;
+    if (y + PICKER_H > vy + vh - 8) y = pt.y - PICKER_H - 20;
+    if (x < vx + 8) x = vx + 8;
+    if (y < vy + 8) y = vy + 8;
+
+    g_pickerHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        PICKER_CLASS, L"", WS_POPUP,
+        x, y, PICKER_W, PICKER_H, NULL, NULL, g_hInst, NULL);
+    if (!g_pickerHwnd) {
+        QSLog("picker: CreateWindowExW FAIL err=%lu", GetLastError());
+        PickerReleaseResources();
+        return;
+    }
+
+    ShowWindow(g_pickerHwnd, SW_SHOWNOACTIVATE);
+    g_pickerTimer = SetTimer(g_pickerHwnd, PICKER_TIMER_ID, PICKER_TIMER_MS, NULL);
+    if (!g_pickerTimer) {
+        QSLog("picker: SetTimer FAIL err=%lu", GetLastError());
+        DestroyWindow(g_pickerHwnd);       /* WM_DESTROY 负责释放资源 */
+        PickerReleaseResources();
+        return;
+    }
+    QSLog("picker: started at (%d,%d) zoom=%d", x, y, g_pickerZoom);
+}
+
 /* ---------------------------------------------------------------- 自检 */
 
 /* 离屏合成一张"遮罩界面"示意图：把指定图片当截图底图，
@@ -6381,6 +6718,130 @@ void TestBitmapDeleteFailure(void)
     TestCheck(g_gdiHeldCount == heldBase, "bitmap delete: custody drained after flush");
     TestCheck(g_gdiHeldDone == done0 + 1, "bitmap delete: held bitmap finally released");
     TestCheck(GdiCount() <= g0, "bitmap delete: no gdi growth");
+}
+
+/* ---- 取色器用例：暂不注册到 RunStabilityTest，由主 Agent 统一接线 ---- */
+
+/* HEX 格式化：大小写、补零必须正确；缓冲区不足时整体失败且一个字符都不写。
+ * 暂未注册到 RunStabilityTest，用 unused 属性避免 gcc 的“定义未使用”告警。 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void TestColorToHex(void)
+{
+    WCHAR buf[8];
+
+    TestCheck(ColorToHex(RGB(0, 0, 0), buf, 8) && !wcscmp(buf, L"#000000"),
+              "picker hex: black");
+    TestCheck(ColorToHex(RGB(1, 2, 3), buf, 8) && !wcscmp(buf, L"#010203"),
+              "picker hex: zero padded");
+    TestCheck(ColorToHex(RGB(255, 0, 16), buf, 8) && !wcscmp(buf, L"#FF0010"),
+              "picker hex: uppercase");
+
+    /* buffer=7 差一个结尾 0：返回 FALSE，且不能写出任何字符 */
+    const WCHAR sentinel = (WCHAR)0x7FFF;
+    WCHAR small[8];
+    for (int i = 0; i < 8; i++) small[i] = sentinel;
+    BOOL ok = ColorToHex(RGB(10, 20, 30), small, 7);
+    BOOL untouched = TRUE;
+    for (int i = 0; i < 8; i++) if (small[i] != sentinel) untouched = FALSE;
+    printf("picker hex: 7-char buffer ok=%d untouched=%d\n", ok, untouched);
+    TestCheck(!ok && untouched, "picker hex: 7-char buffer rejected without writing");
+}
+
+/* 采样路径：往 16x16 32bpp DIB 写已知像素，再用 PickerSampleFromDC 读回。
+ * 不碰真实屏幕，也不启动消息泵。 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void TestPickerSampleDib(void)
+{
+    enum { DW = 16, DH = 16 };
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = DW;
+    bi.bmiHeader.biHeight      = -DH;          /* top-down：行地址就是 y */
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP hbm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HDC dc = hbm ? CreateCompatibleDC(NULL) : NULL;
+    HGDIOBJ old = NULL;
+    if (!hbm || !bits || !dc || !GdiSelect(dc, hbm, &old)) {
+        if (dc) DeleteDC(dc);
+        if (hbm) GdiDiscardBitmap(hbm);
+        TestCheck(FALSE, "picker sample: dib surface");
+        return;
+    }
+
+    /* 像素内容按坐标编码，读回后能同时验证坐标换算和通道顺序 */
+    for (int y = 0; y < DH; y++) {
+        BYTE *row = (BYTE *)bits + (size_t)y * DW * 4;
+        for (int x = 0; x < DW; x++) {
+            row[x * 4 + 0] = (BYTE)(x * 16);    /* B */
+            row[x * 4 + 1] = (BYTE)(y * 16);    /* G */
+            row[x * 4 + 2] = (BYTE)(x + y);     /* R */
+            row[x * 4 + 3] = 255;
+        }
+    }
+
+    COLORREF c = 0;
+    BOOL p00 = PickerSampleFromDC(dc, 0, 0, &c) && c == RGB(0, 0, 0);
+    BOOL p1515 = PickerSampleFromDC(dc, 15, 15, &c) && c == RGB(30, 240, 240);
+    BOOL p37 = PickerSampleFromDC(dc, 3, 7, &c) && c == RGB(10, 112, 48);
+    COLORREF edge = 0;
+    BOOL oob = !PickerSampleFromDC(dc, 16, 0, &edge);
+    BOOL nulls = !PickerSampleFromDC(NULL, 0, 0, &c) && !PickerSampleFromDC(dc, 0, 0, NULL);
+
+    printf("picker sample: dib %dx%d p00=%d p1515=%d p37=%d oob=%d nulls=%d\n",
+           DW, DH, p00, p1515, p37, oob, nulls);
+    TestCheck(p00, "picker sample: dib pixel (0,0)");
+    TestCheck(p1515, "picker sample: dib pixel (15,15)");
+    TestCheck(p37, "picker sample: dib pixel (3,7)");
+    TestCheck(oob, "picker sample: out-of-range pixel rejected");
+    TestCheck(nulls, "picker sample: NULL arguments rejected");
+
+    GdiRestore(dc, old, "picker sample dib");
+    DeleteDC(dc);
+    GdiDiscardBitmap(hbm);
+}
+
+/* 生命周期：启动后句柄/timer/三份资源都在，停止后全部清零；重复启动/停止安全。
+ * 不启动消息泵，因此 WM_TIMER/WM_PAINT 不会跑，也就不会读真实屏幕。 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void TestPickerLifecycle(void)
+{
+    /* 预热两遍：窗口类注册和窗口创建的系统级一次性缓存不算泄漏 */
+    for (int i = 0; i < 2; i++) { PickerStart(); PickerStop(); }
+
+    DWORD g0 = GdiCount();
+    int fails = 0;
+    for (int i = 0; i < 50; i++) {
+        PickerStart();
+        HWND h1 = g_pickerHwnd;
+        if (!h1 || !IsWindow(h1) || !g_pickerTimer ||
+            !g_pickerScreenDc || !g_pickerMemDc || !g_pickerDib) fails++;
+
+        PickerStart();                     /* 重复调用：不得重建窗口或资源 */
+        if (g_pickerHwnd != h1 || !g_pickerTimer) fails++;
+
+        PickerStop();
+        if (g_pickerHwnd || g_pickerTimer || g_pickerScreenDc ||
+            g_pickerMemDc || g_pickerDib) fails++;
+
+        PickerStop();                      /* 重复停止同样安全 */
+        if (g_pickerHwnd || g_pickerScreenDc || g_pickerMemDc || g_pickerDib) fails++;
+    }
+    printf("picker lifecycle: 50x start/stop, fails=%d, gdi %lu -> %lu\n",
+           fails, (unsigned long)g0, (unsigned long)GdiCount());
+    TestCheck(fails == 0, "picker lifecycle: 50x start/stop keeps resources consistent");
+    TestCheck(GdiCount() <= g0, "picker lifecycle: gdi count back to baseline");
 }
 
 static int RunStabilityTest(void)
