@@ -77,6 +77,13 @@ static HFONT      g_fontToast;
 static HWND       g_toast;
 static WCHAR      g_toastText[256];
 
+/* 延迟截图倒计时：复用 QS_Toast 气泡，不新增窗口类 */
+#define TOAST_TIMER_AUTO       1    /* 普通提示：1.5s 后自动关闭 */
+#define TOAST_TIMER_COUNTDOWN  2    /* 倒计时提示：每秒驱动一次 DelayOnTick */
+static BOOL       g_delayActive;      /* 倒计时进行中 */
+static int        g_delayRemain;      /* 剩余秒数 */
+static BOOL       g_toastCountdown;   /* 当前气泡归倒计时所有，不做 1.5s 自动关闭 */
+
 /* 热键预设 */
 typedef struct { UINT mods; UINT vk; const WCHAR *label; } HotkeyPreset;
 static const HotkeyPreset g_presets[] = {
@@ -1600,6 +1607,9 @@ static BOOL BuildUniqueShotPath(const WCHAR *dir, WCHAR *out, DWORD cch)
 
 /* ---------------------------------------------------------------- 提示气泡 */
 
+static void CancelDelayedCapture(void);
+static void DelayOnTick(void);
+
 static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
@@ -1627,17 +1637,31 @@ static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_TIMER:
-        KillTimer(h, 1);
+        /* 倒计时模式由 DelayOnTick 接力；普通提示到点就关 */
+        if (wp == TOAST_TIMER_COUNTDOWN) {
+            if (g_toastCountdown && g_toast == h) DelayOnTick();
+            else KillTimer(h, TOAST_TIMER_COUNTDOWN);
+            return 0;
+        }
+        KillTimer(h, TOAST_TIMER_AUTO);
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
-        if (g_toast == h) g_toast = NULL;
+        if (g_toast == h) {
+            g_toast = NULL;
+            /* 气泡没了，倒计时不可能继续展示，状态一并清掉，避免悬挂计时 */
+            g_toastCountdown = FALSE;
+            g_delayActive    = FALSE;
+            g_delayRemain    = 0;
+        }
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
 
-static void ToastShowAt(const WCHAR *text, int sx, int sy)
+/* 创建气泡并绘制文字。countdown=TRUE 时注册 1s 倒计时计时器，
+ * 否则维持 1.5s 自动关闭的原有行为。 */
+static void ToastShowInternal(const WCHAR *text, int sx, int sy, BOOL countdown)
 {
     if (g_toast) { DestroyWindow(g_toast); g_toast = NULL; }
     if (!text || !*text) return;
@@ -1673,13 +1697,21 @@ static void ToastShowAt(const WCHAR *text, int sx, int sy)
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         TOAST_CLASS, L"", WS_POPUP, x, y, w, h,
         NULL, NULL, g_hInst, NULL);
-    if (!g_toast) return;
+    if (!g_toast) { g_toastCountdown = FALSE; return; }
+
+    g_toastCountdown = countdown;
 
     HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 10, 10);
     if (rgn && !SetWindowRgn(g_toast, rgn, TRUE)) DeleteObject(rgn);   /* 设置失败时区域还归我们，要删 */
 
     ShowWindow(g_toast, SW_SHOWNOACTIVATE);
-    SetTimer(g_toast, 1, 1500, NULL);
+    if (countdown) SetTimer(g_toast, TOAST_TIMER_COUNTDOWN, 1000, NULL);
+    else           SetTimer(g_toast, TOAST_TIMER_AUTO, 1500, NULL);
+}
+
+static void ToastShowAt(const WCHAR *text, int sx, int sy)
+{
+    ToastShowInternal(text, sx, sy, FALSE);
 }
 
 /* ---------------------------------------------------------------- 遮罩窗口 */
@@ -3339,6 +3371,76 @@ static void StartCapture(void)
     QSLog("StartCapture: shown, visible=%d", IsWindowVisible(g_ov.hwnd));
 }
 
+/* ---------------------------------------------------------------- 延迟截图 */
+
+/* 倒计时气泡：文字里带上剩余秒数，并提示如何取消 */
+static void ToastShowCountdown(int sec)
+{
+    WCHAR text[128];
+    if (sec <= 0) return;
+    wsprintfW(text, L"%d 秒后截图 · 再按一次取消", sec);
+    ToastShowInternal(text,
+                      GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) / 2,
+                      GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) / 2,
+                      TRUE);
+}
+
+/* 取消倒计时：状态先清，再销毁气泡（WM_DESTROY 也不会误伤别的状态） */
+static void CancelDelayedCapture(void)
+{
+    if (!g_delayActive && !g_toastCountdown) return;
+    g_delayActive    = FALSE;
+    g_delayRemain    = 0;
+    g_toastCountdown = FALSE;
+    if (g_toast) {
+        KillTimer(g_toast, TOAST_TIMER_COUNTDOWN);
+        DestroyWindow(g_toast);
+        g_toast = NULL;
+    }
+}
+
+static void StartDelayedCapture(int sec)
+{
+    if (g_ov.hwnd) return;                 /* 已在截图，忽略重复请求 */
+    if (sec <= 0) { StartCapture(); return; }
+
+    CancelDelayedCapture();                /* 重复触发时重新计时，不叠加 */
+    g_delayActive = TRUE;
+    g_delayRemain = sec;
+    ToastShowCountdown(sec);
+    if (!g_toast) {                        /* 气泡没建出来就别留悬挂状态，直接截 */
+        g_delayActive = FALSE;
+        g_delayRemain = 0;
+        StartCapture();
+    }
+}
+
+/* 每秒一次：先更新文案/重设计时；归零时务必先销毁气泡再抓屏，
+ * 否则桌面上残留的倒计时气泡会被拍进截图。 */
+static void DelayOnTick(void)
+{
+    if (!g_delayActive) return;
+    if (g_ov.hwnd) {                       /* 别的入口已经开拍：倒计时作废，别把气泡留在遮罩上 */
+        CancelDelayedCapture();
+        return;
+    }
+
+    g_delayRemain--;
+    if (g_delayRemain > 0) {
+        if (g_toast) {
+            wsprintfW(g_toastText, L"%d 秒后截图 · 再按一次取消", g_delayRemain);
+            InvalidateRect(g_toast, NULL, FALSE);
+            SetTimer(g_toast, TOAST_TIMER_COUNTDOWN, 1000, NULL);
+        }
+        return;
+    }
+
+    g_delayActive    = FALSE;
+    g_toastCountdown = FALSE;
+    if (g_toast) { DestroyWindow(g_toast); g_toast = NULL; }
+    StartCapture();
+}
+
 /* ---------------------------------------------------------------- 托盘 / 菜单 */
 
 /* 注销当前生效的热键（退出时用） */
@@ -3498,8 +3600,19 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_HOTKEY:
-        QSLog("WM_HOTKEY id=0x%X", (unsigned)LOWORD(wp));
-        if (g_hotkeyId && LOWORD(wp) == g_hotkeyId) StartCapture();
+        QSLog("WM_HOTKEY id=0x%X delay=%d", (unsigned)LOWORD(wp), (int)g_delayActive);
+        if (g_hotkeyId && LOWORD(wp) == g_hotkeyId) {
+            if (g_delayActive) {           /* 倒计时中再按热键 = 取消本次延迟截图 */
+                CancelDelayedCapture();
+                ToastShowAt(L"已取消延迟截图",
+                            GetSystemMetrics(SM_XVIRTUALSCREEN) +
+                                GetSystemMetrics(SM_CXVIRTUALSCREEN) / 2,
+                            GetSystemMetrics(SM_YVIRTUALSCREEN) +
+                                GetSystemMetrics(SM_CYVIRTUALSCREEN) - 90);
+            } else {
+                StartCapture();
+            }
+        }
         return 0;
 
     case WM_COMMAND: {
@@ -5007,6 +5120,67 @@ static void TestHotkeyAllOccupied(void)
     HotkeyUnregisterActive();
 
     RegRestoreHotkey(&bk);
+}
+
+/* 延迟截图：状态机的建立/取消 + 100 次循环时 GDI 计数不增长。
+ * 倒计时气泡只走 Toast 的 DestroyWindow 路径，不额外新建 GDI 对象。 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void TestDelayedCaptureState(void)
+{
+    /* 预热一轮：Toast 首次创建会带出窗口管理器的进程级缓存 */
+    StartDelayedCapture(5);
+    CancelDelayedCapture();
+
+    DWORD g0 = GdiCount();
+    int bad = 0;
+    for (int i = 0; i < 100; i++) {
+        StartDelayedCapture(5);
+        if (!g_delayActive || g_delayRemain != 5 || !g_toast || !g_toastCountdown) bad++;
+        CancelDelayedCapture();
+        if (g_delayActive || g_delayRemain != 0 || g_toast || g_toastCountdown) bad++;
+    }
+    DWORD g1 = GdiCount();
+    printf("delay state: 100x start/cancel, gdi %lu -> %lu, bad=%d\n", g0, g1, bad);
+    TestCheck(bad == 0, "delay: start arms state, cancel clears it");
+    TestCheck(g1 <= g0, "delay: 100x start/cancel does not grow gdi count");
+}
+
+/* 倒计时归零：必须先销毁气泡再抓屏，否则气泡会被拍进截图；
+ * 抓屏成功后用真实关闭路径（WM_OV_CLOSE）收尾。 */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void TestDelayedCaptureExpire(void)
+{
+    StartDelayedCapture(1);
+    TestCheck(g_delayActive && g_delayRemain == 1 && g_toast != NULL,
+              "delay expire: countdown armed for 1s");
+
+    DelayOnTick();
+    TestCheck(g_toast == NULL, "delay expire: toast destroyed before capture");
+    TestCheck(g_ov.hwnd != NULL, "delay expire: capture started");
+    TestCheck(g_delayActive == FALSE, "delay expire: countdown flag cleared");
+
+    /* 收尾：走 OverlayClose → WM_OV_CLOSE，与生产路径一致 */
+    HWND ov = g_ov.hwnd;
+    if (ov) {
+        OverlayClose();
+        MSG m;
+        for (int i = 0; i < 50 && g_ov.hwnd == ov; i++) {
+            if (!PeekMessageW(&m, ov, 0, 0, PM_REMOVE)) { Sleep(10); continue; }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (g_ov.hwnd == ov) {                 /* 兜底：消息没送到也不能漏资源 */
+            g_ov.hwnd = NULL;
+            DestroyWindow(ov);
+            OverlayReleaseAll();
+        }
+    }
+    TestCheck(g_ov.hwnd == NULL, "delay expire: overlay cleaned up");
+    TestCheck(g_delayActive == FALSE, "delay expire: no countdown left behind");
 }
 
 /* GDI 句柄生命周期：选入/恢复/释放的成功与失败分支、临时字体与画笔循环 */
