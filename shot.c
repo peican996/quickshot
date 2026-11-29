@@ -2631,20 +2631,148 @@ static void OverlayReleaseAll(void)
 
 static void OverlayClose(void);
 
-typedef struct {
+typedef struct PinData {
     HBITMAP hbm;
     void   *bits;          /* DIB 像素指针，复制到剪贴板用 */
     HDC     hdc;
     HBITMAP oldBmp;        /* 建 DC 时原来的位图，销毁前要选回去 */
-    int     w, h;
+    HWND    hwnd;
+    int     w, h;          /* 原图尺寸，也是 DIB 尺寸；缩放只改窗口大小 */
+    int     baseW, baseH;  /* 原图尺寸（缩放基准） */
+    int     scalePct;      /* 显示缩放百分比 25..400 */
+    BYTE    alpha;         /* 窗口透明度 20..255 */
+    BOOL    locked;        /* 锁定位移，不允许拖动 */
+    BOOL    clickThrough;  /* 点击穿透 */
     POINT   dragFrom;      /* 按下时的屏幕坐标 */
     POINT   winAt;         /* 按下时的窗口左上角 */
     BOOL    dragging;
+    struct PinData *next;  /* 所有在用钉图窗口的单链表 */
 } PinData;
 
-#define PIN_MENU_COPY   1
-#define PIN_MENU_SAVE   2
-#define PIN_MENU_CLOSE  3
+static PinData *g_pinList  = NULL;
+static int      g_pinCount = 0;
+
+#define PIN_MENU_COPY        1
+#define PIN_MENU_SAVE        2
+#define PIN_MENU_CLOSE       3
+#define PIN_MENU_ALPHA_BASE  20   /* 20..23 对应 100/80/60/40% */
+#define PIN_MENU_ZOOM_BASE   30   /* 30..33 对应 50/100/150/200% */
+#define PIN_MENU_LOCK        40
+#define PIN_MENU_CLICKTHRU   41
+#define PIN_MENU_CLOSE_ALL   42
+
+static void PinRegister(PinData *pd)
+{
+    if (!pd) return;
+    pd->next  = g_pinList;
+    g_pinList = pd;
+    g_pinCount++;
+}
+
+/* 幂等：不在链表里就什么也不做，允许 PinDestroyAll 与 WM_DESTROY 双重调用 */
+static void PinUnregister(PinData *pd)
+{
+    PinData **pp = &g_pinList;
+    if (!pd) return;
+    while (*pp) {
+        if (*pp == pd) {
+            *pp = pd->next;
+            pd->next = NULL;
+            if (g_pinCount > 0) g_pinCount--;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static void PinApplyAlpha(PinData *pd, int alpha)
+{
+    if (!pd) return;
+    if (alpha < 20)  alpha = 20;
+    if (alpha > 255) alpha = 255;
+    pd->alpha = (BYTE)alpha;
+    if (pd->hwnd) SetLayeredWindowAttributes(pd->hwnd, 0, (BYTE)alpha, LWA_ALPHA);
+}
+
+/* 切换 WS_EX_TRANSPARENT，保留其它扩展样式 */
+static void PinSetClickThrough(PinData *pd, BOOL on)
+{
+    if (!pd) return;
+    pd->clickThrough = on ? TRUE : FALSE;
+    if (!pd->hwnd) return;
+    LONG_PTR ex = GetWindowLongPtrW(pd->hwnd, GWL_EXSTYLE);
+    if (on) ex |= WS_EX_TRANSPARENT;
+    else    ex &= ~(LONG_PTR)WS_EX_TRANSPARENT;
+    SetWindowLongPtrW(pd->hwnd, GWL_EXSTYLE, ex);
+}
+
+static void PinToggleLock(PinData *pd)
+{
+    if (!pd) return;
+    pd->locked = pd->locked ? FALSE : TRUE;
+    if (pd->locked) {                 /* 锁定瞬间结束可能进行中的拖动 */
+        pd->dragging = FALSE;
+        if (pd->hwnd && GetCapture() == pd->hwnd) ReleaseCapture();
+    }
+}
+
+/* 缩放百分比夹取到 25..400，结果尺寸最小 8px */
+static BOOL PinComputeZoom(int baseW, int baseH, int scalePct, int *outW, int *outH)
+{
+    int s, w, h;
+    if (baseW <= 0 || baseH <= 0) return FALSE;
+
+    s = scalePct;
+    if (s < 25)  s = 25;
+    if (s > 400) s = 400;
+
+    w = (int)(((long long)baseW * s + 50) / 100);
+    h = (int)(((long long)baseH * s + 50) / 100);
+    if (w < 8) w = 8;
+    if (h < 8) h = 8;
+
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    return TRUE;
+}
+
+/* 只改窗口尺寸，位图始终是原图；WM_PAINT 用 StretchBlt 画到当前客户区 */
+static void PinZoomBy(PinData *pd, int deltaPct)
+{
+    int s, w, h;
+    if (!pd) return;
+
+    s = pd->scalePct + deltaPct;
+    if (s < 25)  s = 25;
+    if (s > 400) s = 400;
+    pd->scalePct = s;
+    if (!PinComputeZoom(pd->baseW, pd->baseH, s, &w, &h)) return;
+    if (!pd->hwnd) return;
+
+    SetWindowPos(pd->hwnd, HWND_TOPMOST, 0, 0, w, h,
+                 SWP_NOMOVE | SWP_NOACTIVATE);
+    InvalidateRect(pd->hwnd, NULL, FALSE);
+}
+
+static void PinDestroyAll(void)
+{
+    while (g_pinList) {
+        PinData *pd = g_pinList;
+        HWND hw = pd->hwnd;
+
+        PinUnregister(pd);            /* 先摘链，避免 DestroyWindow 重入 */
+        if (!hw || !DestroyWindow(hw)) {
+            /* 窗口不存在或销毁失败：WM_DESTROY 不会来，自己收尾 */
+            if (pd->hdc) {
+                if (pd->oldBmp) GdiRestore(pd->hdc, pd->oldBmp, "pin destroy all bitmap");
+                DeleteDC(pd->hdc);
+                GdiFlushDeferred();
+            }
+            if (pd->hbm) GdiDiscardBitmap(pd->hbm);
+            free(pd);
+        }
+    }
+}
 
 static void PinToast(HWND h, const WCHAR *msg)
 {
@@ -2705,11 +2833,17 @@ static LRESULT CALLBACK PinProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
-        if (pd && pd->hdc) {
-            BitBlt(dc, 0, 0, pd->w, pd->h, pd->hdc, 0, 0, SRCCOPY);
+        RECT cr;
+        GetClientRect(h, &cr);
+        /* 缩放不缓存位图：始终从原 DIB 拉伸到当前客户区 */
+        if (pd && pd->hdc && pd->w > 0 && pd->h > 0 && cr.right > 0 && cr.bottom > 0) {
+            int oldMode = SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, NULL);
+            StretchBlt(dc, 0, 0, cr.right, cr.bottom, pd->hdc, 0, 0, pd->w, pd->h, SRCCOPY);
+            SetStretchBltMode(dc, oldMode);
             /* 描一圈细边，和白底页面区分开 */
             HBRUSH b = CreateSolidBrush(RGB(120, 120, 120));
-            RECT r = { 0, 0, pd->w, pd->h };
+            RECT r = { 0, 0, cr.right, cr.bottom };
             if (b) {
                 FrameRect(dc, &r, b);
                 DeleteObject(b);
@@ -2719,8 +2853,12 @@ static LRESULT CALLBACK PinProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_MOUSEWHEEL:
+        if (pd) PinZoomBy(pd, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 25 : -25);
+        return 0;
+
     case WM_LBUTTONDOWN:
-        if (pd) {
+        if (pd && !pd->locked) {
             SetCapture(h);
             pd->dragging = TRUE;
             GetCursorPos(&pd->dragFrom);
@@ -2754,10 +2892,50 @@ static LRESULT CALLBACK PinProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         HMENU mu = CreatePopupMenu();
         if (!mu) return 0;
 
-        AppendMenuW(mu, MF_STRING,    PIN_MENU_COPY,  L"复制图片");
-        AppendMenuW(mu, MF_STRING,    PIN_MENU_SAVE,  L"另存为 PNG...");
-        AppendMenuW(mu, MF_SEPARATOR, 0,              NULL);
-        AppendMenuW(mu, MF_STRING,    PIN_MENU_CLOSE, L"关闭钉图");
+        BOOL locked  = (pd && pd->locked) ? TRUE : FALSE;
+        BOOL thru    = (pd && pd->clickThrough) ? TRUE : FALSE;
+        int  pctNow  = pd ? pd->scalePct : 100;
+        BYTE alphaNow = pd ? pd->alpha : 255;
+
+        /* 透明度子菜单 */
+        {
+            static const WCHAR *const atxt[4] = { L"100%", L"80%", L"60%", L"40%" };
+            static const int          apct[4] = { 100, 80, 60, 40 };
+            HMENU sub = CreatePopupMenu();
+            if (sub) {
+                for (int i = 0; i < 4; i++) {
+                    int a = apct[i] * 255 / 100;
+                    AppendMenuW(sub, MF_STRING | (alphaNow == (BYTE)a ? MF_CHECKED : 0),
+                                PIN_MENU_ALPHA_BASE + i, atxt[i]);
+                }
+                AppendMenuW(mu, MF_POPUP, (UINT_PTR)sub, L"透明度");
+            }
+        }
+
+        /* 缩放下拉 */
+        {
+            static const WCHAR *const ztxt[4] = { L"50%", L"100%", L"150%", L"200%" };
+            static const int          zpct[4] = { 50, 100, 150, 200 };
+            HMENU sub = CreatePopupMenu();
+            if (sub) {
+                for (int i = 0; i < 4; i++) {
+                    AppendMenuW(sub, MF_STRING | (pctNow == zpct[i] ? MF_CHECKED : 0),
+                                PIN_MENU_ZOOM_BASE + i, ztxt[i]);
+                }
+                AppendMenuW(mu, MF_POPUP, (UINT_PTR)sub, L"缩放");
+            }
+        }
+
+        AppendMenuW(mu, MF_STRING | (locked ? MF_CHECKED : 0), PIN_MENU_LOCK,
+                    locked ? L"解锁位置" : L"锁定位置");
+        AppendMenuW(mu, MF_STRING | (thru ? MF_CHECKED : 0), PIN_MENU_CLICKTHRU,
+                    L"点击穿透");
+        AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(mu, MF_STRING,    PIN_MENU_COPY,      L"复制图片");
+        AppendMenuW(mu, MF_STRING,    PIN_MENU_SAVE,      L"另存为 PNG...");
+        AppendMenuW(mu, MF_SEPARATOR, 0,                  NULL);
+        AppendMenuW(mu, MF_STRING,    PIN_MENU_CLOSE,     L"关闭钉图");
+        AppendMenuW(mu, MF_STRING,    PIN_MENU_CLOSE_ALL, L"关闭全部钉图");
 
         POINT p;
         GetCursorPos(&p);
@@ -2768,9 +2946,22 @@ static LRESULT CALLBACK PinProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         DestroyMenu(mu);
         PostMessageW(h, WM_NULL, 0, 0);     /* 不补这条菜单可能不消失 */
 
-        if (cmd == PIN_MENU_COPY)       PinCopy(h, pd);
-        else if (cmd == PIN_MENU_SAVE)  PinSaveAs(h, pd);
+        if (cmd == PIN_MENU_COPY)      PinCopy(h, pd);
+        else if (cmd == PIN_MENU_SAVE) PinSaveAs(h, pd);
         else if (cmd == PIN_MENU_CLOSE) DestroyWindow(h);
+        else if (cmd == PIN_MENU_CLOSE_ALL) PinDestroyAll();
+        else if (cmd == PIN_MENU_LOCK)     PinToggleLock(pd);
+        else if (cmd == PIN_MENU_CLICKTHRU) PinSetClickThrough(pd, thru ? FALSE : TRUE);
+        else if (cmd >= PIN_MENU_ALPHA_BASE && cmd < PIN_MENU_ALPHA_BASE + 4) {
+            static const int apct[4] = { 100, 80, 60, 40 };
+            PinApplyAlpha(pd, apct[cmd - PIN_MENU_ALPHA_BASE] * 255 / 100);
+        } else if (cmd >= PIN_MENU_ZOOM_BASE && cmd < PIN_MENU_ZOOM_BASE + 4) {
+            static const int zpct[4] = { 50, 100, 150, 200 };
+            if (pd) {
+                pd->scalePct = zpct[cmd - PIN_MENU_ZOOM_BASE];
+                PinZoomBy(pd, 0);       /* 0 增量 = 按当前 scalePct 重新计算 */
+            }
+        }
         return 0;
     }
 
@@ -2784,6 +2975,7 @@ static LRESULT CALLBACK PinProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         if (pd) {
+            PinUnregister(pd);
             if (pd->hdc) {
                 /* 先选回原位图；即使还原失败，DeleteDC 也会解除引用，位图仍可删除 */
                 if (pd->oldBmp) GdiRestore(pd->hdc, pd->oldBmp, "pin window bitmap");
@@ -2808,6 +3000,10 @@ static void CreatePinWindow(HBITMAP hbm, void *bits, int w, int h, int x, int y)
     pd->bits = bits;
     pd->w    = w;
     pd->h    = h;
+    pd->baseW    = w;
+    pd->baseH    = h;
+    pd->scalePct = 100;
+    pd->alpha    = 255;
     pd->hdc = CreateCompatibleDC(NULL);
     if (!pd->hdc) { GdiDiscardBitmap(hbm); free(pd); return; }
 
@@ -2822,7 +3018,7 @@ static void CreatePinWindow(HBITMAP hbm, void *bits, int w, int h, int x, int y)
     pd->oldBmp = (HBITMAP)oldBmp;
 
     HWND hw = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         PIN_CLASS, L"", WS_POPUP,
         x, y, w, h, NULL, NULL, g_hInst, pd);
     if (!hw) {
@@ -2833,6 +3029,9 @@ static void CreatePinWindow(HBITMAP hbm, void *bits, int w, int h, int x, int y)
         free(pd);
         return;
     }
+    pd->hwnd = hw;
+    SetLayeredWindowAttributes(hw, 0, pd->alpha, LWA_ALPHA);
+    PinRegister(pd);
     ShowWindow(hw, SW_SHOWNOACTIVATE);
     QSLog("pin window created %dx%d at (%d,%d)", w, h, x, y);
     ToastShowAt(L"已钉住 · 拖动移动，右键出菜单", x + w / 2, y + h + 14);
@@ -6842,6 +7041,139 @@ static void TestPickerLifecycle(void)
            fails, (unsigned long)g0, (unsigned long)GdiCount());
     TestCheck(fails == 0, "picker lifecycle: 50x start/stop keeps resources consistent");
     TestCheck(GdiCount() <= g0, "picker lifecycle: gdi count back to baseline");
+}
+
+/* ------------------------------------------------- 钉图增强自检（暂不注册） */
+
+static HBITMAP TestPinMakeDib(int w, int h, void **ppBits)
+{
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -h;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP hbm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!hbm || !bits) {
+        if (ppBits) *ppBits = NULL;
+        GdiDiscardBitmap(hbm);
+        return NULL;
+    }
+    if (ppBits) *ppBits = bits;
+    return hbm;
+}
+
+__attribute__((unused))
+static void TestPinZoomMath(void)
+{
+    int w = 0, h = 0;
+    BOOL ok;
+
+    ok = PinComputeZoom(100, 60, 25, &w, &h);
+    printf("pin zoom: 25%% -> %dx%d\n", w, h);
+    TestCheck(ok && w == 25 && h == 15, "pin zoom: 25% size");
+
+    ok = PinComputeZoom(100, 60, 100, &w, &h);
+    TestCheck(ok && w == 100 && h == 60, "pin zoom: 100% size");
+
+    ok = PinComputeZoom(100, 60, 400, &w, &h);
+    TestCheck(ok && w == 400 && h == 240, "pin zoom: 400% size");
+
+    ok = PinComputeZoom(4, 4, 25, &w, &h);
+    printf("pin zoom: tiny 4x4@25%% -> %dx%d\n", w, h);
+    TestCheck(ok && w == 8 && h == 8, "pin zoom: minimum 8px");
+
+    ok = PinComputeZoom(100, 60, 1, &w, &h);
+    TestCheck(ok && w == 25 && h == 15, "pin zoom: below-range clamps to 25%");
+
+    ok = PinComputeZoom(100, 60, 9999, &w, &h);
+    TestCheck(ok && w == 400 && h == 240, "pin zoom: above-range clamps to 400%");
+
+    TestCheck(!PinComputeZoom(0, 60, 100, &w, &h), "pin zoom: rejects zero base");
+}
+
+__attribute__((unused))
+static void TestPinListLifecycle(void)
+{
+    DWORD g0 = GdiCount();
+    int   base = g_pinCount;
+    int   made = 0;
+
+    for (int i = 0; i < 3; i++) {
+        void *bits = NULL;
+        HBITMAP hbm = TestPinMakeDib(16, 16, &bits);
+        if (!hbm) continue;
+        CreatePinWindow(hbm, bits, 16, 16, -300 - i * 24, -300);
+        if (g_pinCount == base + made + 1) made++;
+    }
+    printf("pin list: created=%d count=%d\n", made, g_pinCount);
+    TestCheck(made == 3, "pin list: three pin windows created");
+    TestCheck(g_pinCount == base + 3, "pin list: g_pinCount == 3");
+    TestCheck(g_pinList != NULL, "pin list: head registered");
+
+    PinDestroyAll();
+    TestCheck(g_pinCount == 0 && g_pinList == NULL, "pin list: all pins destroyed");
+
+    PinDestroyAll();                     /* 幂等，不应有副作用 */
+    TestCheck(g_pinCount == 0 && g_pinList == NULL, "pin list: destroy-all idempotent");
+
+    ToastShowAt(NULL, 0, 0);             /* 关掉钉图提示，避免干扰 GDI 基线 */
+    GdiFlushDeferred();
+    DWORD g1 = GdiCount();
+    printf("pin list: gdi %lu -> %lu\n", g0, g1);
+    TestCheck(g1 <= g0, "pin list: gdi back to baseline");
+}
+
+__attribute__((unused))
+static void TestPinStyleToggle(void)
+{
+    DWORD g0 = GdiCount();
+    int   base = g_pinCount;
+
+    void *bits = NULL;
+    HBITMAP hbm = TestPinMakeDib(24, 24, &bits);
+    if (!hbm) { TestCheck(FALSE, "pin style: make dib"); return; }
+    CreatePinWindow(hbm, bits, 24, 24, -400, -400);
+
+    PinData *pd = g_pinList;
+    if (!pd) { TestCheck(FALSE, "pin style: pin window created"); return; }
+
+    PinApplyAlpha(pd, 0);
+    printf("pin alpha: 0 -> %d\n", (int)pd->alpha);
+    TestCheck(pd->alpha == 20, "pin alpha: 0 clamps to 20");
+
+    PinApplyAlpha(pd, 9999);
+    printf("pin alpha: 9999 -> %d\n", (int)pd->alpha);
+    TestCheck(pd->alpha == 255, "pin alpha: 9999 clamps to 255");
+
+    PinSetClickThrough(pd, TRUE);
+    LONG_PTR ex = GetWindowLongPtrW(pd->hwnd, GWL_EXSTYLE);
+    TestCheck((ex & WS_EX_TRANSPARENT) != 0, "pin clickthrough: WS_EX_TRANSPARENT set");
+    TestCheck(pd->clickThrough, "pin clickthrough: state on");
+
+    PinSetClickThrough(pd, FALSE);
+    ex = GetWindowLongPtrW(pd->hwnd, GWL_EXSTYLE);
+    TestCheck((ex & WS_EX_TRANSPARENT) == 0, "pin clickthrough: WS_EX_TRANSPARENT cleared");
+    TestCheck((ex & WS_EX_LAYERED) != 0, "pin clickthrough: other ex styles kept");
+    TestCheck(!pd->clickThrough, "pin clickthrough: state off");
+
+    PinToggleLock(pd);
+    TestCheck(pd->locked, "pin lock: toggle on");
+    PinToggleLock(pd);
+    TestCheck(!pd->locked, "pin lock: toggle off");
+
+    PinDestroyAll();
+    TestCheck(g_pinCount == base && g_pinList == NULL, "pin style: no pin left");
+
+    ToastShowAt(NULL, 0, 0);
+    GdiFlushDeferred();
+    DWORD g1 = GdiCount();
+    printf("pin style: gdi %lu -> %lu\n", g0, g1);
+    TestCheck(g1 <= g0, "pin style: no gdi growth");
 }
 
 static int RunStabilityTest(void)
